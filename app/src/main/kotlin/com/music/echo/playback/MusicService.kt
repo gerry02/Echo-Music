@@ -657,6 +657,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     playerMixSinks.values.forEach { it.mixMode = on || mixStartPending != null }
     if (on == automixEnabled) return
     automixEnabled = on
+    analyzeUpcomingTracks()
     if (on) {
       prepareAutomixForCurrentPair()
       scheduleCrossfade()
@@ -3404,6 +3405,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     reason: Int,
   ) {
     cutoffGuard.onTrackChanged(mediaItem?.mediaId)
+    if (automixEnabled) analyzeUpcomingTracks()
     val prevItem = trackedMediaItem
     resumePodcastPosition(mediaItem, prevItem, reason)
     applyEpisodeSpeed()
@@ -3932,8 +3934,13 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     }
   }
 
+  override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+    if (automixEnabled) analyzeUpcomingTracks()
+  }
+
   override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
     updateNotification()
+    if (automixEnabled) analyzeUpcomingTracks()
     if (shuffleModeEnabled) {
 
       if (player.mediaItemCount == 0) return
@@ -6067,7 +6074,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         } else {
           AutomixPlanResult(plan = null, pairAnalyzed = false)
         }
-      if (automixEnabled && planResult.pairAnalyzed) analyzeUpcomingTracks()
+      if (automixEnabled) analyzeUpcomingTracks()
       // A mix source: the transition runs on the one-clock engine, inside this player's output.
       val mixSink = playerMixSinks[player]
       val mixPlan = planResult.plan
@@ -6419,26 +6426,76 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   }
 
   /**
-   * Queue lookahead: analyze the next few upcoming tracks while the current one plays, so beat data
-   * is ready by the time their transition is planned.
+   * Analysis ahead of playback for a Mix: every song still to come in the queue, the next one first,
+   * one at a time in the background (see [echo.music.iad1tya.playback.mix.AnalysisQueue]), so each
+   * transition finds both songs analyzed. The fetch goes through the player's own cache, so the next
+   * songs are buffered for the mixer too.
    */
+  private val analysisQueue by lazy {
+    echo.music.iad1tya.playback.mix.AnalysisQueue(
+      isReady = { id -> withContext(Dispatchers.IO) { isAnalysisReady(id) } },
+      analyze = { id ->
+        maybeAnalyzeBeat(id, BeatAnalysisPriority.LOOKAHEAD)
+        beatAnalysisJobs[id]?.job?.join()
+        withContext(Dispatchers.IO) { isAnalysisReady(id) }
+      },
+      limits = ::analysisLimits,
+      log = { automixLog(it) },
+    )
+  }
+  private var analysisQueueJob: Job? = null
+
+  private fun isAnalysisReady(mediaId: String): Boolean {
+    val row = database.beatInfo(mediaId) ?: return false
+    // A song cut short in this session waits for a later one: nothing more to do for it now.
+    return row.analysisVersion >= BeatAnalyzer.VERSION || mediaId in partiallyAnalyzed
+  }
+
+  /** Low battery or battery saver, data saver, mobile data: the queue analyzes less ahead. */
+  private fun analysisLimits(): echo.music.iad1tya.playback.mix.AnalysisQueue.Limits {
+    val battery =
+      runCatching {
+          registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        }
+        .getOrNull()
+    val level = battery?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    val scale = (battery?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100) ?: 100).coerceAtLeast(1)
+    val plugged = (battery?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+    val powerSave = getSystemService(android.os.PowerManager::class.java)?.isPowerSaveMode == true
+    val lowBattery = !plugged && ((level >= 0 && level * 100 / scale < ANALYSIS_LOW_BATTERY_PERCENT) || powerSave)
+    val cm = getSystemService(android.net.ConnectivityManager::class.java)
+    val metered = runCatching { cm?.isActiveNetworkMetered == true }.getOrDefault(false)
+    val dataSaver =
+      runCatching {
+          cm?.restrictBackgroundStatus == android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        }
+        .getOrDefault(false)
+    return echo.music.iad1tya.playback.mix.AnalysisQueue.Limits(lowBattery, dataSaver, metered)
+  }
+
+  /** Starts or stops the analysis queue with the Mix, and gives it the songs to come. */
   private fun analyzeUpcomingTracks() {
-    val timeline = player.currentTimeline
-    if (timeline.isEmpty) return
-    // Skip the immediate next item: the transition planner already enqueues it
-    // (with priority over this far-queue lookahead).
-    var index =
-      timeline.getNextWindowIndex(
-        player.currentMediaItemIndex,
-        REPEAT_MODE_OFF,
-        player.shuffleModeEnabled,
-      )
-    if (index == C.INDEX_UNSET) return
-    repeat(if (automixPickBestNext) BEST_NEXT_CANDIDATES - 1 else 2) {
-      index = timeline.getNextWindowIndex(index, REPEAT_MODE_OFF, player.shuffleModeEnabled)
-      if (index == C.INDEX_UNSET) return
-      maybeAnalyzeBeat(player.getMediaItemAt(index).mediaId, BeatAnalysisPriority.LOOKAHEAD)
+    if (!automixEnabled) {
+      analysisQueueJob?.cancel()
+      analysisQueueJob = null
+      analysisQueue.setUpcoming(emptyList())
+      return
     }
+    if (analysisQueueJob?.isActive != true) {
+      analysisQueueJob = scope.launch(Dispatchers.IO) { analysisQueue.run() }
+    }
+    val timeline = player.currentTimeline
+    val ids = ArrayList<String>()
+    if (!timeline.isEmpty && player.currentMediaItemIndex != C.INDEX_UNSET) {
+      var index = player.currentMediaItemIndex
+      while (ids.size < ANALYSIS_QUEUE_MAX) {
+        index = timeline.getNextWindowIndex(index, REPEAT_MODE_OFF, player.shuffleModeEnabled)
+        if (index == C.INDEX_UNSET) break
+        ids += player.getMediaItemAt(index).mediaId
+      }
+    }
+    analysisQueue.setUpcoming(ids)
+    analysisQueue.wake()
   }
 
   /**
@@ -7027,6 +7084,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     private const val MIX_DECODE_LEAD_MS = 25_000L
     /** Beats after the blend over which the engine brings the next song back to its own tempo. */
     private const val MIX_EASE_BEATS = 8
+    private const val ANALYSIS_QUEUE_MAX = 300
+    private const val ANALYSIS_LOW_BATTERY_PERCENT = 20
     /** Blend progress from which the screen shows the next song. */
     private const val MIX_SHOW_NEXT_AT = 0.5f
     /** Room after the blend (the tempo ramp, the player taking over) before the outgoing song ends. */
