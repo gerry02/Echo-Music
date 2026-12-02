@@ -217,6 +217,18 @@ object SongStructure {
       out += Section(if (i == 0) 0L else ms(phrases[i].from), endMs, kinds[i], (100 * p / n / top).toInt().coerceIn(0, 100))
       i = j
     }
+    // A drop starts on the bar where the bass comes in: the phrase grid can put it a bar or two off
+    // (the user heard drops landing late). Within two bars of it, the biggest rise of the bass.
+    for (q in 1 until out.size) {
+      if (out[q].kind != Kind.DROP) continue
+      val k = Math.round((out[q].startMs - first) / barMs).toInt()
+      val best = (maxOf(1, k - 2)..minOf(bars - 1, k + 2)).maxByOrNull { bLow[it] - bLow[it - 1] } ?: continue
+      if (best == k) continue
+      val at = ms(best)
+      if (at <= out[q - 1].startMs || at >= out[q].endMs) continue
+      out[q - 1] = out[q - 1].copy(endMs = at)
+      out[q] = out[q].copy(startMs = at)
+    }
     return out
   }
 

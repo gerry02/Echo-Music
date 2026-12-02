@@ -64,8 +64,8 @@ class MixBench {
         positionMs = 0,
         fadeMs = 8_000,
         tailRoomMs = 7_000L,
-        force = System.getProperty("mix.style")?.takeIf { it != "NOSTEMS" }?.let { AutomixPlanner.Style.valueOf(it) },
-        stems = separator != null && System.getProperty("mix.style") != "NOSTEMS",
+        force = System.getProperty("mix.style")?.takeIf { it != "NOSTEMS" && it != "STEMS" }?.let { AutomixPlanner.Style.valueOf(it) },
+        stems = separator != null && System.getProperty("mix.style") == "STEMS",
       ) ?: error("no plan")
     log(
       "plan: ${plan.reason}: mix at %.2f s for %.1f s, B from %.2f s at x%.4f, bass swap at %.2f"
@@ -79,8 +79,32 @@ class MixBench {
     // then the player moves to B at its own tempo.
     val beatMs = plan.overlapMs * plan.beatFraction
     // Stem by stem, as the phone will: both songs' transition windows split with Spleeter.
+    if (System.getProperty("mix.style") != "STEMS") {
+      // Without stems (the classic DJ way): the kicks lined up on the songs themselves.
+      // Beat This! on both songs right where the blend is.
+      fun mono(x: FloatArray, fromMs: Long, toMs: Long): MonoPcm {
+        val f0 = (fromMs.coerceAtLeast(0) * rate / 1000).toInt()
+        val f1 = (toMs * rate / 1000).toInt().coerceAtMost(x.size / 2)
+        return MonoPcm(FloatArray(f1 - f0) { (x[(f0 + it) * 2] + x[(f0 + it) * 2 + 1]) * 0.5f }, rate)
+      }
+      val oFrom = (plan.triggerMs - 2_000).coerceAtLeast(0)
+      val iFrom = (plan.incomingStartMs - 1_000).coerceAtLeast(0)
+      val lag =
+        BeatAlign.lagMs(
+          beatThis,
+          mono(a, oFrom, plan.triggerMs + plan.overlapMs + 1_000), oFrom.toDouble(),
+          mono(b, iFrom, plan.incomingStartMs + (plan.overlapMs * plan.incomingSpeed).toLong() + 1_000), iFrom.toDouble(),
+          plan.triggerMs.toDouble(), plan.incomingStartMs.toDouble(), plan.incomingSpeed.toDouble(), plan.overlapMs.toDouble(),
+          plan.overlapMs * plan.beatFraction.toDouble(),
+        )
+      log("beats: the next song's fall ${lag?.let { "%.0f ms late".format(it) } ?: "(too few beats to tell)"}")
+      if (lag != null && kotlin.math.abs(lag) >= 5) {
+        plan = plan.copy(incomingStartMs = plan.incomingStartMs + (lag * plan.incomingSpeed).toLong())
+        log("beats: the next song starts at %.3f s instead".format(plan.incomingStartMs / 1000.0))
+      }
+    }
     val stems =
-      if (separator != null && System.getProperty("mix.style") != "NOSTEMS") {
+      if (separator != null && System.getProperty("mix.style") == "STEMS") {
         val t0 = System.nanoTime()
         val outEnd = plan.triggerMs + plan.overlapMs + AutomixPlanner.TAIL_FILL_MS + 1_000
         val w1 = stemWindow(aPath, plan.triggerMs - 500, outEnd)

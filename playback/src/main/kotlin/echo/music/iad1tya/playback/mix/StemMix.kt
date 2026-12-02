@@ -456,3 +456,64 @@ object StemAlign {
     return lags[lags.size / 2] * 5.0
   }
 }
+
+/**
+ * The same alignment as [StemAlign] without stems: the kick band of the songs themselves (both
+ * mixes under ~120 Hz: kick and bass, the bass's onsets mostly on the kicks). Interleaved stereo at
+ * [rate]; [a] from frame [aStart] of the outgoing song, [b] from frame [bStart] of the next one.
+ */
+object KickAlign {
+  fun lagMs(a: FloatArray, aStart: Long, aFrom: Long, b: FloatArray, bStart: Long, bFrom: Long, speed: Double, frames: Long, beatMs: Double, rate: Int): Double? {
+    fun window(x: FloatArray, start: Long): StemWindow {
+      val n = x.size / 2
+      val l = FloatArray(n) { x[it * 2] }
+      val r = FloatArray(n) { x[it * 2 + 1] }
+      val z = Array(2) { FloatArray(n) }
+      return StemWindow(start, z, arrayOf(l, r), z, z)
+    }
+    return StemAlign.lagMs(window(a, aStart), aFrom, window(b, bStart), bFrom, speed, frames, beatMs, rate)
+  }
+}
+
+/**
+ * The next song lined up on the outgoing one by their beats as Beat This! hears them right where
+ * the blend is (the beat grids are measured elsewhere in each song and drift by tens of ms over a
+ * minute; a kick-band match can lock on an off-beat bassline): for each of the next song's beats in
+ * the blend, how far after the nearest outgoing beat it would sound; the median.
+ */
+object BeatAlign {
+  /**
+   * [out] is the outgoing song from [outStartMs], [inc] the next one from [incStartMs]; the blend
+   * starts at [triggerMs] with the next song at [incomingStartMs], read at [speed], for
+   * [overlapMs]. Null when too few beats pair up.
+   */
+  fun lagMs(
+    tracker: echo.music.iad1tya.playback.audio.BeatTracker,
+    out: echo.music.iad1tya.playback.audio.MonoPcm,
+    outStartMs: Double,
+    inc: echo.music.iad1tya.playback.audio.MonoPcm,
+    incStartMs: Double,
+    triggerMs: Double,
+    incomingStartMs: Double,
+    speed: Double,
+    overlapMs: Double,
+    beatMs: Double,
+  ): Double? {
+    val ob = tracker.track(out)?.beatsMs?.map { it + outStartMs }?.sorted() ?: return null
+    val ib = tracker.track(inc)?.beatsMs?.map { it + incStartMs } ?: return null
+    if (ob.size < 8) return null
+    val diffs = ArrayList<Double>()
+    for (b in ib) {
+      if (b < incomingStartMs || b > incomingStartMs + overlapMs * speed) continue
+      val t = triggerMs + (b - incomingStartMs) / speed
+      var i = java.util.Collections.binarySearch(ob, t).let { if (it < 0) -it - 1 else it }
+      if (i >= ob.size) i = ob.size - 1
+      val near = listOfNotNull(ob.getOrNull(i), ob.getOrNull(i - 1)).minByOrNull { kotlin.math.abs(it - t) } ?: continue
+      val d = t - near
+      if (kotlin.math.abs(d) < beatMs / 2) diffs += d
+    }
+    if (diffs.size < 8) return null
+    diffs.sort()
+    return diffs[diffs.size / 2]
+  }
+}

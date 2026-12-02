@@ -202,6 +202,8 @@ object AutomixPlanner {
     val tailFillMs: Long = 0L,
     /** How long the next song takes to return to its own tempo after the blend; -1: the caller's. */
     val easeMs: Long = -1L,
+    /** The next song builds under the outgoing phrase and drops on the cue (a DJ's EQ hand-over). */
+    val dropOnCue: Boolean = false,
   )
 
   /** Length of the filtered blend between two songs with a beat that are not beat-synced. */
@@ -696,7 +698,9 @@ object AutomixPlanner {
     for (sec in sections) {
       var t = sec.startMs.toDouble()
       while (t < sec.endMs - 1) {
-        if (!(sec.kind == SongStructure.Kind.DROP && t == sec.startMs.toDouble())) starts += t to sec.kind
+        // A breakdown phrase must lie inside the breakdown (not run into the drop after it).
+        val inside = sec.kind != SongStructure.Kind.BREAKDOWN || t + phrase <= sec.endMs + out.periodMs * 2
+        if (inside && !(sec.kind == SongStructure.Kind.DROP && t == sec.startMs.toDouble())) starts += t to sec.kind
         t += phrase
       }
     }
@@ -766,6 +770,7 @@ object AutomixPlanner {
       tailFill = if (fillMs >= 1_000) tailFill(speed) else 0f,
       tailFillMs = fillMs,
       easeMs = ease.toLong(),
+      dropOnCue = true,
     )
   }
 
@@ -872,6 +877,7 @@ object AutomixPlanner {
 
   fun mixAt(plan: Plan, progress: Float): Mix {
     val p = progress.coerceIn(0f, 1f)
+    if (plan.style == Style.BEAT_MATCH && plan.dropOnCue) return dropOnCue(plan, p)
     if (plan.style == Style.ECHO_OUT) {
       // Bars 1-3: the next song rises thin under the outgoing phrase, which thins out. The last
       // beat before the one: the outgoing song into the echo, its dry sound gone with it. On the
@@ -974,8 +980,34 @@ object AutomixPlanner {
     )
   }
 
+  /**
+   * A DJ's hand-over into the next song's drop, with the EQ only (no stems): the next song comes up
+   * under the outgoing phrase with its bass killed and its mids down; over the last two bars before
+   * the drop the outgoing highs go (the hats pass to the next song) and the next song's mids come
+   * up; on the drop the basslines swap within a beat and the outgoing song leaves within a bar.
+   */
+  private fun dropOnCue(plan: Plan, p: Float): Mix {
+    val beat = plan.beatFraction
+    val bar = 4 * beat
+    val cue = plan.bassSwapAt
+    val lead = (cue - 2 * bar).coerceAtLeast(0f)
+    val swap = smoothstep(ramp(p, cue - beat, cue))
+    val inGain = 0.85f * sin(PI / 2 * ramp(p, 0f, lead)).toFloat() + 0.15f * smoothstep(ramp(p, lead, cue))
+    val outGain =
+      (1f - 0.15f * smoothstep(ramp(p, lead, cue))) * kotlin.math.cos(PI / 2 * ramp(p, cue, minOf(1f, cue + bar))).toFloat()
+    return Mix(
+      outGain = outGain,
+      inGain = inGain,
+      outBassCut = swap,
+      inBassCut = 1f - swap,
+      outHighCut = 0.7f * smoothstep(ramp(p, lead, cue)),
+      outMidCut = 0.5f * smoothstep(ramp(p, cue - bar, cue)),
+      inMidCut = 0.5f * (1f - smoothstep(ramp(p, lead, cue))),
+    )
+  }
+
   /** The outgoing song's floor at the end of a blend: only when nothing is stretched (no drift). */
-  private fun tailFill(speed: Float): Float = if (abs(speed - 1f) < 0.015f) TAIL_FILL else 0f
+  private fun tailFill(speed: Float): Float = if (withStems && abs(speed - 1f) < 0.015f) TAIL_FILL else 0f
 
   /** The old band-by-band hand-over (kept for reference in tests of other styles). */
   @Suppress("unused")
