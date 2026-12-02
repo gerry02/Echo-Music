@@ -214,6 +214,42 @@ object BeatAnalyzer {
       extractor.setDataSource(source)
     }
 
+  /**
+   * A stretch of a song ([startMs], [lengthMs]) decoded to mono, with where it really starts (ms):
+   * for lining two songs' beats up right where they are mixed. Null when not readable (not cached).
+   */
+  fun decodeWindow(source: MediaDataSource, startMs: Long, lengthMs: Long, shouldCancel: () -> Boolean = { false }): Pair<MonoPcm, Long>? {
+    val extractor = MediaExtractor()
+    try {
+      extractor.setDataSource(source)
+      var format: MediaFormat? = null
+      for (i in 0 until extractor.trackCount) {
+        val f = extractor.getTrackFormat(i)
+        if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+          extractor.selectTrack(i)
+          format = f
+          break
+        }
+      }
+      if (format == null) return null
+      val startUs = startMs.coerceAtLeast(0) * 1000
+      extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+      if (extractor.sampleTime in 0 until startUs - 3_000_000) {
+        while (extractor.sampleTime in 0 until startUs - 500_000) {
+          if (!extractor.advance() || shouldCancel()) break
+        }
+      }
+      if (extractor.sampleTime < 0) return null
+      val actualStartMs = max(0L, extractor.sampleTime) / 1000
+      return decodeMono(extractor, format, lengthMs * 1000, shouldCancel)?.let { it to actualStartMs }
+    } catch (e: Exception) {
+      Timber.tag(TAG).d("Window at %d ms not readable (%s)", startMs, e.message)
+      return null
+    } finally {
+      extractor.release()
+    }
+  }
+
   private fun analyzeSource(
     knownBpm: Float? = null,
     wantMiddle: Boolean = true,

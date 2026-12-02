@@ -5945,6 +5945,47 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       scope.launch { scheduleCrossfade() }
       return
     }
+    // The next song lined up by the beats Beat This! hears right where the blend is, against the
+    // outgoing ones there: the grids come from elsewhere in each song and drift by tens of ms.
+    echo.music.iad1tya.playback.audio.BeatAnalyzer.tracker?.let { tracker ->
+      val t = plan.transition
+      val lag =
+        withContext(Dispatchers.Default) {
+          runCatching {
+              val outCache = if (downloadCache.getCachedSpans(plan.currentId).isNotEmpty()) downloadCache else playerCache
+              val oFrom = (t.triggerMs - 2_000).coerceAtLeast(0)
+              val iFrom = (t.incomingStartMs - 1_000).coerceAtLeast(0)
+              val ow =
+                echo.music.iad1tya.playback.audio.CacheMediaDataSource(outCache, plan.currentId).use {
+                  echo.music.iad1tya.playback.audio.BeatAnalyzer.decodeWindow(it, oFrom, t.overlapMs + 3_000)
+                }
+              val iw =
+                echo.music.iad1tya.playback.audio.CacheMediaDataSource(nextCache, plan.nextId).use {
+                  echo.music.iad1tya.playback.audio.BeatAnalyzer.decodeWindow(it, iFrom, (t.overlapMs * t.incomingSpeed).toLong() + 2_000)
+                }
+              if (ow == null || iw == null) {
+                null
+              } else {
+                echo.music.iad1tya.playback.mix.BeatAlign.lagMs(
+                  tracker,
+                  ow.first, ow.second.toDouble(),
+                  iw.first, iw.second.toDouble(),
+                  t.triggerMs.toDouble(), t.incomingStartMs.toDouble(), t.incomingSpeed.toDouble(),
+                  t.overlapMs.toDouble(), t.overlapMs * t.beatFraction.toDouble(),
+                )
+              }
+            }
+            .getOrNull()
+        }
+      automixLog("mix: beats in the blend: the next song's fall ${lag?.let { "%.0f ms late".format(it) } ?: "not measured"}")
+      if (lag != null && kotlin.math.abs(lag) >= 5) {
+        plan = plan.copy(transition = t.copy(incomingStartMs = t.incomingStartMs + (lag * t.incomingSpeed).toLong()))
+      }
+    }
+    if (player.currentMediaItem?.mediaId != outgoingId || plan.triggerTimeMs - player.currentPosition < 1_000) {
+      automixLog("mix: too late to arm after lining the beats up (pos ${player.currentPosition}, mix at ${plan.triggerTimeMs})")
+      return
+    }
     mixDecoder?.stop()
     val decoder =
       echo.music.iad1tya.playback.mix
