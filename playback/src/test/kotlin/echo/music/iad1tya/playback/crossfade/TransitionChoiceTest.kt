@@ -52,8 +52,20 @@ class TransitionChoiceTest {
     )
 
   @Test
-  fun aVoiceToTheEndOfARadioEditGetsALongEchoOut() {
+  fun aVoiceNearTheEndHandsOverRightAfterItsLastLine() {
     val out = track(sections = radioEdit, lastVocal = 190_000)
+    val next = track(sections = radioEdit, firstVocal = 20_000)
+    val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    assertEquals(plan.reason, Style.BEAT_MATCH, plan.style)
+    // The next song's drop on the first bar after the last line.
+    val cueMs = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
+    assertTrue("cue at $cueMs", cueMs >= 190_000 && cueMs <= 192_250)
+    assertEquals(16_250.0, plan.incomingStartMs + plan.overlapMs * plan.bassSwapAt.toDouble(), 1.0)
+  }
+
+  @Test
+  fun aVoiceToTheVeryEndGetsALongEchoOut() {
+    val out = track(sections = radioEdit, lastVocal = 192_200)
     val next = track(sections = radioEdit, firstVocal = 20_000)
     val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
     assertEquals(plan.reason, Style.ECHO_OUT, plan.style)
@@ -74,7 +86,7 @@ class TransitionChoiceTest {
         Section(176_250, 192_250, Kind.DROP, 95),
         Section(192_250, 200_250, Kind.OUTRO, 10),
       )
-    val out = track(sections = sections, lastVocal = 190_000)
+    val out = track(sections = sections, lastVocal = 192_000)
     val next = track(sections = radioEdit, firstVocal = 20_000)
     val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
     assertTrue(plan.reason, plan.reason.contains("breakdown"))

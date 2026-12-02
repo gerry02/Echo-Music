@@ -57,12 +57,12 @@ class AutomixPlannerTest {
   }
 
   @Test
-  fun incomingIntroPlaysUnderTheOutroAndItsBodyArrivesAsTheBlendEnds() {
+  fun incomingIntroPlaysUnderTheOutroAndItsBodyArrivesOnTheCue() {
     val incoming = track(bpm = 120f, mixIn = 26_250)
     val plan = AutomixPlanner.plan(track(), incoming, positionMs = 60_000, fadeMs = 5_000)!!
     assertEquals(Style.BEAT_MATCH, plan.style)
-    // 16 s blend at speed 1: the incoming body (26.25 s) lands at the blend end.
-    assertEquals(26_250L - plan.overlapMs, plan.incomingStartMs)
+    // At speed 1 the incoming body (26.25 s) lands on the cue, where the next song takes over.
+    assertEquals(26_250L - (plan.overlapMs * plan.bassSwapAt).toLong(), plan.incomingStartMs)
     assertOnGrid(plan.incomingStartMs, 250.0, 2000.0)
   }
 
@@ -161,7 +161,7 @@ class AutomixPlannerTest {
     assertFalse(AutomixPlanner.keysCompatible(a, b)!!)
     val plan = AutomixPlanner.plan(a, b, 60_000, 5_000)!!
     assertTrue("${plan.overlapMs}", plan.overlapMs >= 16_000)
-    assertTrue(AutomixPlanner.mixAt(plan, 0.3f).inBassCut > 0.99f)
+    assertTrue(AutomixPlanner.mixAt(plan, 0.2f).inBassCut > 0.99f)
     // A minor and C major are relative keys.
     assertTrue(
       AutomixPlanner.keysCompatible(
@@ -182,18 +182,19 @@ class AutomixPlannerTest {
     assertEquals(1f, start.inBassCut, 0.001f)
     assertEquals(0f, start.outBassCut, 0.001f)
     val end = AutomixPlanner.mixAt(plan, 1f)
-    assertEquals(0f, end.outGain, 0.001f)
+    // The outgoing song ends the blend on its floor (no bass), the next one whole.
+    assertEquals(plan.tailFill, end.outGain, 0.001f)
     assertEquals(1f, end.inGain, 0.001f)
     assertEquals(0f, end.inBassCut, 0.001f)
     assertEquals(1f, end.outBassCut, 0.001f)
-    // Band by band, never twice: one bassline at a time, the outgoing highs gone by the swap,
-    // and no hole in the level.
     for (i in 0..100) {
       val p = i / 100f
       val m = AutomixPlanner.mixAt(plan, p)
-      assertTrue("both basslines at $p", m.outBassCut + m.inBassCut >= 0.99f)
+      // One bassline at a time: their crossover is equal-power, never two at full.
+      val outBass = m.outGain * (1 - m.outBassCut)
+      val inBass = m.inGain * (1 - m.inBassCut)
+      assertTrue("both basslines at $p: $outBass + $inBass", outBass * outBass + inBass * inBass <= 1.05f)
       assertTrue("level hole at $p", m.outGain + m.inGain >= 0.9f)
-      if (p >= plan.bassSwapAt) assertTrue("outgoing highs still there at $p", m.outLowPass >= 0.6f)
     }
   }
 
@@ -219,26 +220,32 @@ class AutomixPlannerTest {
   }
 
   @Test
-  fun bassSwapLandsOnAPhraseBoundary() {
-    // 4-bar blend (clashing keys): swap after 2 bars; 8-bar blend: after 4 bars.
-    val a = track().copy(keyPitchClass = 0, keyIsMinor = false)
-    val b = track().copy(keyPitchClass = 6, keyIsMinor = false)
-    // Keys that clash keep the long blend (8 bars), the swap after 4.
-    val clash = AutomixPlanner.plan(a, b, 60_000, 5_000)!!
-    assertEquals(Style.BEAT_MATCH, clash.style)
-    assertEquals(16f / 32f, clash.bassSwapAt, 0.0001f)
+  fun theNextSongComesInLayersAndIsWholeByTheCue() {
     val long = AutomixPlanner.plan(track(), track(), 60_000, 5_000)!!
+    // No voices known: the cue halfway, on a bar.
     assertEquals(16f / 32f, long.bassSwapAt, 0.0001f)
-    // The incoming song is held thin until the swap, then opens.
-    assertTrue(AutomixPlanner.mixAt(long, 0.2f).inHighPass > 0.5f)
-    assertEquals(0f, AutomixPlanner.mixAt(long, 0.7f).inHighPass, 0.001f)
-    // It opens gradually, not in one step at the swap.
-    val before = AutomixPlanner.mixAt(long, 0.45f).inHighPass
-    assertTrue("$before", before > 0.05f && before < 0.55f)
-    // The basslines cross over a bar: halfway through it both are half cut.
-    val mid = AutomixPlanner.mixAt(long, 0.5f + 2f / 32f)
-    assertEquals(0.5f, mid.outBassCut, 0.05f)
-    assertEquals(0.5f, mid.inBassCut, 0.05f)
+    // Its mids first, thin (high-passed); its bass not before bar 3.
+    val early = AutomixPlanner.mixAt(long, 0.15f)
+    assertTrue("${early.inGain}", early.inGain > 0.1f)
+    assertTrue(early.inHighPass > 0.5f)
+    assertEquals(1f, early.inBassCut, 0.001f)
+    // Whole by the cue (bar 4 and a bit).
+    val after = AutomixPlanner.mixAt(long, 0.55f)
+    assertEquals(1f, after.inGain, 0.01f)
+    assertEquals(0f, after.inHighPass, 0.01f)
+    assertEquals(0f, after.inBassCut, 0.01f)
+    // The outgoing highs dulled in the second half, open again by the end.
+    assertTrue(AutomixPlanner.mixAt(long, 0.7f).outLowPass > 0.3f)
+    assertEquals(0f, AutomixPlanner.mixAt(long, 1f).outLowPass, 0.01f)
+  }
+
+  @Test
+  fun theCueComesAfterTheOutgoingSongsLastLine() {
+    val out = track().copy(lastVocalMs = 177_000)
+    val plan = AutomixPlanner.plan(out, track(), 60_000, 5_000)!!
+    val cueMs = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
+    assertTrue("cue at $cueMs", cueMs >= 177_000)
+    assertEquals(0.0, (plan.bassSwapAt * Math.round(plan.overlapMs / 500.0) / 4.0) % 1.0, 0.001)
   }
 
   @Test

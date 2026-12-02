@@ -190,6 +190,12 @@ object AutomixPlanner {
     val outLoop: Loop? = null,
     /** A loop on the next song's intro, to make it last the blend. */
     val inLoop: Loop? = null,
+    /**
+     * The outgoing song's level at the end of the blend (0..1): it does not vanish there but lingers
+     * quietly under the next song, fading over [tailFillMs] while that one settles at its own tempo.
+     */
+    val tailFill: Float = 0f,
+    val tailFillMs: Long = 0L,
   )
 
   /** Length of the filtered blend between two songs with a beat that are not beat-synced. */
@@ -544,12 +550,19 @@ object AutomixPlanner {
         }
       }
     }
-    val swapBeatGuess = beats / 2
+    // The cue (after automix-engine, LGPL-2.1): the beat where the next song takes over, its drop
+    // there: the first beat after the outgoing song's last line, between half and 7/8 of the blend.
+    val cueBeat =
+      (out.lastVocalMs?.let { ceil((it - trigger) / outPeriod).toInt() } ?: (beats / 2))
+        .coerceIn(beats / 2, beats * 7 / 8)
+        .let { (it + 3) / 4 * 4 }
+        .coerceAtMost(beats * 7 / 8)
+    val swapBeatGuess = cueBeat
 
     val overlapMs = beats * outPeriod
-    // The incoming body arrives as the blend ends: start its intro that many beats earlier.
+    // The next song's drop lands on the cue: its build plays under the outgoing song before it.
     var incomingStart =
-      (incoming.dropMs ?: incoming.trustedMixInMs)?.let { (it - beats * inPeriod).coerceAtLeast(inFirstBar) }
+      (incoming.dropMs ?: incoming.trustedMixInMs)?.let { (it - cueBeat * inPeriod).coerceAtLeast(inFirstBar) }
         ?.coerceAtMost(MAX_MIX_IN_MS.toDouble()) ?: inFirstBar
     // Its first voice only once it has taken over (after the swap), at best after the blend.
     incoming.firstVocalMs?.toDouble()?.let { firstLine ->
@@ -558,10 +571,6 @@ object AutomixPlanner {
       }
     }
 
-    // Swap the basslines on a phrase boundary near the middle: 4 bars into an 8-bar blend.
-    val phrase = if (beats >= 32) 16 else if (beats >= 16) 8 else 4
-    val swapBeat =
-      (Math.round(beats / 2.0 / phrase) * phrase).toInt().coerceIn(4, maxOf(4, beats - 4))
     return Plan(
       style = Style.BEAT_MATCH,
       triggerMs = trigger.roundToLong(),
@@ -569,10 +578,12 @@ object AutomixPlanner {
       overlapMs = overlapMs.roundToLong(),
       incomingSpeed = speed,
       restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * outPeriod).roundToLong(),
-      bassSwapAt = swapBeat.toFloat() / beats,
+      bassSwapAt = cueBeat.toFloat() / beats,
       beatFraction = 1f / beats,
       filters = true,
-      reason = "beat match ${beats} beats",
+      reason = "beat match ${beats} beats, the next song in on beat $cueBeat",
+      tailFill = tailFill(speed),
+      tailFillMs = TAIL_FILL_MS,
     )
   }
 
@@ -719,6 +730,13 @@ object AutomixPlanner {
     val inHighCut: Float = 0f,
   )
 
+  /** 3.6 kHz on the outgoing low-pass, 320 Hz on the incoming high-pass (their scales). */
+  private const val OUT_DARK = 0.51f
+  private const val IN_BED_HIGH_PASS = 0.73f
+  /** The outgoing floor (automix-engine measures 0.28..0.65; a fixed middle here), and its fade. */
+  private const val TAIL_FILL = 0.35f
+  const val TAIL_FILL_MS = 6_480L
+
   /** A drop later than this into a song is not its first drop. */
   private const val MAX_DROP_MS = 75_000L
   /** A breakdown this far into the song may be where a DJ leaves it. */
@@ -795,6 +813,57 @@ object AutomixPlanner {
         inHighPass = 0.55f * (1f - smoothstep(ramp(p, 0.3f, 0.8f))),
       )
     }
+    return handOver(plan, p)
+  }
+
+  /**
+   * The long blend's hand-over, after automix-engine's stem curves (LGPL-2.1; there per stem, here
+   * per band with the EQ and filters). Over the blend's bars, the cue being where the next song
+   * takes over (its drop):
+   * - the next song comes in in layers: its mids first, high-passed (320 Hz) until shortly before
+   *   the cue, its drums, then its bass from bar 2, all of it whole by the cue;
+   * - the outgoing song's mids start to go at bar 2, its drums and bass from a bar or so before the
+   *   cue, down to a floor ([Plan.tailFill]), then the rest of the way after the cue; its highs are
+   *   dulled (3.6 kHz low-pass) in the second half and open again by the end;
+   * - one bassline at a time around the cue.
+   */
+  private fun handOver(plan: Plan, p: Float): Mix {
+    val total = 0.25f / plan.beatFraction // bars
+    val k = total / 8f
+    val bars = p * total
+    val cue = plan.bassSwapAt * total
+    val tail = minOf(7.5f * k, cue + 0.45f * k)
+    fun fi(s: Float, e: Float) = sin(PI / 2 * smoothstep(ramp(bars, s, e))).toFloat()
+    fun fo(s: Float, e: Float) = kotlin.math.cos(PI / 2 * smoothstep(ramp(bars, s, e))).toFloat()
+    val fill = plan.tailFill
+    fun floor(x: Float) = fill + (1 - fill) * x
+    val outMids = floor(0.72f * fo(tail, total) + 0.28f * fo(2f * k, tail))
+    val outDrums = floor(0.68f * fo(tail, total) + 0.32f * fo(maxOf(3f * k, cue - 2.5f * k), tail))
+    // The basslines cross over a bar at the cue (there over ~1.5 bars): one at a time, as asked.
+    val outBass = fo(maxOf(2f * k, cue - 1f * k), minOf(7.7f * k, cue + 0.15f * k))
+    val outGain = maxOf(outMids, outDrums)
+    val inMids = fi(0.35f * k, minOf(7.5f * k, cue + 0.25f * k))
+    val inDrums = fi(0.75f * k, minOf(7.7f * k, cue + 0.15f * k))
+    val inBass = fi(maxOf(2f * k, cue - 1f * k), minOf(7.7f * k, cue + 0.15f * k))
+    val inGain = maxOf(inMids, inDrums)
+    return Mix(
+      outGain = outGain,
+      inGain = inGain,
+      // The bass band as a share of each song's gain: one bassline at a time, none under the floor.
+      outBassCut = (1f - outBass / outGain.coerceAtLeast(1e-3f)).coerceIn(0f, 1f),
+      inBassCut = (1f - inBass / inGain.coerceAtLeast(1e-3f)).coerceIn(0f, 1f),
+      outMidCut = (1f - outMids / outGain.coerceAtLeast(1e-3f)).coerceIn(0f, 1f),
+      outLowPass = OUT_DARK * fi(4f * k, 6.5f * k) * fo(7f * k, total),
+      inHighPass = IN_BED_HIGH_PASS * (1f - fi(1.5f * k, cue + 0.25f * k)),
+    )
+  }
+
+  /** The outgoing song's floor at the end of a blend: only when nothing is stretched (no drift). */
+  private fun tailFill(speed: Float): Float = if (abs(speed - 1f) < 0.015f) TAIL_FILL else 0f
+
+  /** The old band-by-band hand-over (kept for reference in tests of other styles). */
+  @Suppress("unused")
+  private fun legacyHandOver(plan: Plan, p: Float): Mix {
     // A DJ's hand-over, band by band, so no band ever sounds twice:
     // - highs: the outgoing song's go (low-pass sweep) while the incoming one comes up, by the swap;
     // - bass: one bassline at a time, swapped over one bar on the phrase boundary;

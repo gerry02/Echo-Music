@@ -77,7 +77,7 @@ class MixBench {
     // As the app does: the whole transition in the mixer (the stretch eased back over 16 beats),
     // then the player moves to B at its own tempo.
     val beatMs = plan.overlapMs * plan.beatFraction
-    engine.arm("a", "b", plan, arraySource(b, bStart), null, 0, plan.overlapMs, easeMs = (beatMs * 8).toLong())
+    engine.arm("a", "b", plan, arraySource(b, bStart), null, 0, plan.overlapMs, easeMs = maxOf((beatMs * 8).toLong(), AutomixPlanner.TAIL_FILL_MS))
 
     // From 20 s before the mix: the outgoing song, block by block like a player.
     val from = ((plan.triggerMs - LEAD_MS) * rate / 1000).coerceAtLeast(0L).toInt()

@@ -65,6 +65,8 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     private set
 
   private var earlyHandover = false
+  /** After the blend the outgoing song lingers at the plan's floor this long, fading. */
+  private var fillFrames = 0L
   private var easeFrames = 0L
   private var easedFrames = 0L
   private var triggerFrame = 0L
@@ -141,6 +143,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   ) {
     this.earlyHandover = earlyHandover && outgoing != null
     easeFrames = if (plan.incomingSpeed == 1f) 0L else msToFrames(easeMs)
+    fillFrames = if (plan.tailFill > 0f) msToFrames(plan.tailFillMs) else 0L
     reset()
     this.outgoingId = outgoingId
     this.incomingId = incomingId
@@ -412,22 +415,34 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
           note = "blend started at frame $t"
         }
         if (state == State.BLENDING && progressAt(t.toDouble()) >= 1f && !earlyHandover) {
-          state = if (easeFrames > 0) State.EASING else State.READY
+          state = if (easeFrames > 0 || fillFrames > 0) State.EASING else State.READY
           if (state == State.READY) inc.goRaw()
         }
+        var fillGain = -1f
         if (state == State.EASING) {
-          // The next song alone, its stretch easing back to its own tempo inside this mixer.
-          val u = (easedFrames.toDouble() / easeFrames).coerceIn(0.0, 1.0)
+          // The next song settles: its stretch eases back to its own tempo inside this mixer, the
+          // outgoing song's floor fades under it.
+          val u = if (easeFrames > 0) (easedFrames.toDouble() / easeFrames).coerceIn(0.0, 1.0) else 1.0
           val sm = u * u * (3 - 2 * u)
-          inc.setSpeed(speed + (1.0 - speed) * sm)
+          if (easeFrames > 0) inc.setSpeed(speed + (1.0 - speed) * sm)
+          if (fillFrames > 0) {
+            val w = (easedFrames.toDouble() / fillFrames).coerceIn(0.0, 1.0)
+            fillGain = (p.tailFill * (1 - w * w * (3 - 2 * w))).toFloat()
+          }
           easedFrames += n
-          if (u >= 1.0) {
+          if (u >= 1.0 && easedFrames >= fillFrames) {
             inc.goRaw()
             state = State.READY
-            note += "; eased to its own tempo"
+            note += if (easeFrames > 0) "; eased to its own tempo" else "; the outgoing floor faded"
           }
         }
         applyMix(p, progressAt(t.toDouble()))
+        if (fillGain >= 0f) {
+          stripA.gain = fillGain
+          stripA.bassCut = 1f
+          stripA.midCut = 0f
+          stripA.lowPass = 0f
+        }
         if (stripA.gain > AUDIBLE && stripB.gain > AUDIBLE) bothAudibleFrames += n
         stripA.processAdd(src, o, result, f * channels, n)
         val b = inc.take(n, channels)
