@@ -57,7 +57,7 @@ class MixBench {
     log("B analysis: %.2f bpm conf %.2f headBar %s mixIn %s start %s first voice %s; %s".format(rb.bpm, rb.confidence, rb.headAnchorMs, rb.mixInPointMs, rb.firstSoundMs, rb.firstVocalMs, rb.phaseNote))
 
     val easeMs = 4_000L
-    val plan =
+    var plan =
       AutomixPlanner.plan(
         track(ra, aMs, sa),
         track(rb, bMs, sb),
@@ -75,7 +75,6 @@ class MixBench {
     plan.inLoop?.let { l -> log("next song's loop up to %.2f s: %s".format(l.endMs / 1000.0, l.pieces.joinToString { "%.0f ms x%d".format(it.lenMs, it.repeats) })) }
 
     val engine = MixEngine(rate)
-    val bStart = plan.incomingStartMs * rate / 1000
     // As the app does: the whole transition in the mixer (the stretch eased back over 16 beats),
     // then the player moves to B at its own tempo.
     val beatMs = plan.overlapMs * plan.beatFraction
@@ -86,13 +85,35 @@ class MixBench {
         val outEnd = plan.triggerMs + plan.overlapMs + AutomixPlanner.TAIL_FILL_MS + 1_000
         val w1 = stemWindow(aPath, plan.triggerMs - 500, outEnd)
         val inLen = (plan.overlapMs * plan.incomingSpeed).toLong() + AutomixPlanner.TAIL_FILL_MS + 14_000
-        val w2 = stemWindow(bPath, plan.incomingStartMs, plan.incomingStartMs + inLen)
+        // A little earlier than planned: the drums may move the start by up to half a beat.
+        val w2 = stemWindow(bPath, plan.incomingStartMs - 600, plan.incomingStartMs + inLen)
         log("stems: both windows split in %d ms".format((System.nanoTime() - t0) / 1_000_000))
+        val lag =
+          StemAlign.lagMs(
+            w1, plan.triggerMs * rate / 1000, w2, plan.incomingStartMs * rate / 1000,
+            plan.incomingSpeed.toDouble(), plan.overlapMs * rate / 1000, plan.overlapMs * plan.beatFraction.toDouble(), rate,
+          )
+        log("drums: the next song's hit ${lag?.let { "%.0f ms late".format(it) } ?: "(too few drums to tell)"}")
+        if (lag != null && kotlin.math.abs(lag) >= 5) {
+          plan = plan.copy(incomingStartMs = plan.incomingStartMs + (lag * plan.incomingSpeed).toLong())
+          log("drums: the next song starts at %.3f s instead".format(plan.incomingStartMs / 1000.0))
+        }
         w1 to w2
       } else null
+    stems?.let { (w1, w2) ->
+      // How well the two songs' drums line up during the blend: the lag (in ms) between their
+      // onsets around the cue, both read where the plan puts them.
+      val cueMs = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
+      for (atBar in listOf(0.25, 0.5, 0.75)) {
+        val tMs = plan.triggerMs + plan.overlapMs * atBar
+        val aFrom = (tMs * rate / 1000).toLong()
+        val bFrom = (plan.incomingStartMs * rate / 1000 + (tMs - plan.triggerMs) * plan.incomingSpeed * rate / 1000).toLong()
+        log("drums lag at %.0f%% of the blend: %s".format(atBar * 100, drumLag(w1, aFrom, w2, bFrom, plan.incomingSpeed.toDouble())))
+      }
+    }
     engine.arm(
-      "a", "b", plan, arraySource(b, bStart), null, 0, plan.overlapMs,
-      easeMs = maxOf((beatMs * 8).toLong(), AutomixPlanner.TAIL_FILL_MS),
+      "a", "b", plan, arraySource(b, plan.incomingStartMs * rate / 1000), null, 0, plan.overlapMs,
+      easeMs = plan.easeMs.takeIf { it >= 0 } ?: maxOf((beatMs * 8).toLong(), AutomixPlanner.TAIL_FILL_MS),
       stems = stems,
       outLastLineMs = ra.lastVocalMs,
     )
@@ -258,6 +279,47 @@ class MixBench {
       to48(st.getValue(StemSeparator.Stem.BASS)),
       to48(st.getValue(StemSeparator.Stem.OTHER)),
     )
+  }
+
+  /**
+   * The lag of the next song's drums behind the outgoing ones over 4 s from those frames (the next
+   * song's read at [speed]): onset envelopes (10 ms) cross-correlated over +-300 ms.
+   */
+  private fun drumLag(a: StemWindow, aFrom: Long, b: StemWindow, bFrom: Long, speed: Double): String {
+    val hop = rate / 100
+    val n = 400
+    val alpha = 1 - kotlin.math.exp(-2 * Math.PI * 120.0 / rate)
+    fun env(w: StemWindow, from: Long, step: Double): DoubleArray {
+      val e = DoubleArray(n)
+      var lp = 0.0
+      for (k in 0 until n) {
+        var s = 0.0
+        for (j in 0 until hop) {
+          val f = from + ((k * hop + j) * step).toLong()
+          if (!w.covers(f)) continue
+          val i = (f - w.startFrame).toInt()
+          lp += ((w.drums[0][i] + w.drums[1][i]) * 0.5 - lp) * alpha
+          s += lp * lp
+        }
+        e[k] = s
+      }
+      // Onsets: the positive rise of the log energy.
+      val l = DoubleArray(n) { kotlin.math.ln(e[it] + 1e-9) }
+      return DoubleArray(n) { if (it == 0) 0.0 else maxOf(0.0, l[it] - l[it - 1]) }
+    }
+    val ea = env(a, aFrom, 1.0)
+    val eb = env(b, bFrom, speed)
+    var best = 0
+    var bestScore = -1.0
+    for (lag in -30..30) {
+      var sc = 0.0
+      for (k in 40 until n - 40) sc += ea[k] * eb[k + lag]
+      if (sc > bestScore) {
+        bestScore = sc
+        best = lag
+      }
+    }
+    return "${best * 10} ms"
   }
 
   private val separator: StemSeparator? by lazy {

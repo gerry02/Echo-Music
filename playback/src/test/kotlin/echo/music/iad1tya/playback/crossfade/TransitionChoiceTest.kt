@@ -52,27 +52,17 @@ class TransitionChoiceTest {
     )
 
   @Test
-  fun aVoiceNearTheEndHandsOverRightAfterItsLastLine() {
-    val out = track(sections = radioEdit, lastVocal = 190_000)
-    val next = track(sections = radioEdit, firstVocal = 20_000)
-    val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
-    assertEquals(plan.reason, Style.BEAT_MATCH, plan.style)
-    // The next song's drop on the first bar after the last line.
-    val cueMs = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
-    assertTrue("cue at $cueMs", cueMs >= 190_000 && cueMs <= 192_250)
-    assertEquals(16_250.0, plan.incomingStartMs + plan.overlapMs * plan.bassSwapAt.toDouble(), 1.0)
-  }
-
-  @Test
-  fun aVoiceToTheVeryEndGetsALongEchoOut() {
-    val out = track(sections = radioEdit, lastVocal = 192_200)
-    val next = track(sections = radioEdit, firstVocal = 20_000)
-    val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
-    assertEquals(plan.reason, Style.ECHO_OUT, plan.style)
-    // Eight bars, the next song's drop on the one after the echoed beat: the outgoing phrase's end.
-    assertEquals(16_000L, plan.overlapMs)
-    assertEquals(192_250L - 14_000, plan.triggerMs)
-    assertEquals(16_250L - 14_000, plan.incomingStartMs)
+  fun aRadioEditBlendsOnItsLastWholePhraseNeverInsideOne() {
+    for (lastVocal in listOf(190_000L, 192_200L)) {
+      val out = track(sections = radioEdit, lastVocal = lastVocal)
+      val next = track(sections = radioEdit, firstVocal = 20_000)
+      val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+      assertEquals(plan.reason, Style.BEAT_MATCH, plan.style)
+      // The last whole phrase (8 bars from 176.25 s), the next drop as it ends.
+      assertEquals(176_250L, plan.triggerMs)
+      assertEquals(16_000L, plan.overlapMs)
+      assertEquals(16_250.0, plan.incomingStartMs + plan.overlapMs * plan.incomingSpeed.toDouble(), 1.0)
+    }
   }
 
   @Test

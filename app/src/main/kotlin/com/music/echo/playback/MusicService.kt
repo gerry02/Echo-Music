@@ -5959,7 +5959,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     // moves to the next song only when it plays at its own tempo, sample exact: no speed change on
     // the player, no switch in the middle of the blend.
     val beatMs = plan.transition.overlapMs * plan.transition.beatFraction
-    val easeMs = maxOf((beatMs * MIX_EASE_BEATS).toLong(), AutomixPlanner.TAIL_FILL_MS)
+    val easeMs = plan.transition.easeMs.takeIf { it >= 0 } ?: maxOf((beatMs * MIX_EASE_BEATS).toLong(), AutomixPlanner.TAIL_FILL_MS)
     // Each song at its own normalized level through the blend (the output's follows the player).
     val levelA = loudnessGainMb(plan.currentId)
     val levelB = loudnessGainMb(plan.nextId)

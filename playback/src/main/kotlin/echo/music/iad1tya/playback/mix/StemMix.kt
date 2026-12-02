@@ -55,8 +55,10 @@ class StemCurves(val bars: Float, val cueBar: Float, val outLastLineBar: Float?,
   /** Outgoing stem gains at bar [b] (past the blend: the floor, faded by [fillLeft] 1..0). */
   fun outgoing(b: Float, fillLeft: Float, dst: FloatArray) {
     if (b >= bars) {
+      // The floor while the next song settles at its own tempo: no drums (two kits drifting apart
+      // by a few ms sound like lag), no bass; its other parts and voice only.
       val g = floor * fillLeft
-      dst[0] = g; dst[1] = g; dst[2] = 0f; dst[3] = g; dst[4] = 0f
+      dst[0] = g; dst[1] = 0f; dst[2] = 0f; dst[3] = g; dst[4] = 0f
       return
     }
     val vStart = minOf(bars, outLastLineBar ?: cueBar)
@@ -387,4 +389,70 @@ object StemLoudness {
   }
 
   private fun Double.pow(x: Double) = Math.pow(this, x)
+}
+
+/**
+ * Lines the next song's drums up with the outgoing song's, by ear as a DJ does: the beat grids come
+ * from a few seconds of each song and can be off by tens of ms (even half a beat) where a blend
+ * starts far into the next song. Both songs' drum stems over the blend, onset envelopes in 5 ms
+ * steps, cross-correlated over at most half a beat; the lag where the kicks meet.
+ */
+object StemAlign {
+  /**
+   * How much later (ms, in output time) the next song's drums hit than the outgoing song's when it
+   * starts at [incFrom] while the outgoing one is at [outFrom], read at [speed] over [frames]
+   * output frames; null when there are too few drums to tell.
+   */
+  fun lagMs(out: StemWindow, outFrom: Long, inc: StemWindow, incFrom: Long, speed: Double, frames: Long, beatMs: Double, rate: Int): Double? {
+    val hop = rate / 200
+    val n = (frames / hop).toInt()
+    if (n < 400) return null
+    // The kicks only (the drum stem under ~120 Hz): hi-hats on the off-beats would lock half a
+    // beat off.
+    val alpha = 1 - kotlin.math.exp(-2 * Math.PI * 120.0 / rate)
+    fun onsets(w: StemWindow, from: Long, step: Double): DoubleArray {
+      val e = DoubleArray(n)
+      var lp = 0.0
+      for (k in 0 until n) {
+        var s = 0.0
+        for (j in 0 until hop) {
+          val f = from + ((k.toLong() * hop + j) * step).toLong()
+          if (!w.covers(f)) continue
+          val i = (f - w.startFrame).toInt()
+          lp += ((w.drums[0][i] + w.drums[1][i]) * 0.5 - lp) * alpha
+          s += lp * lp
+        }
+        e[k] = kotlin.math.ln(s + 1e-9)
+      }
+      return DoubleArray(n) { if (it == 0) 0.0 else maxOf(0.0, e[it] - e[it - 1]) }
+    }
+    val a = onsets(out, outFrom, 1.0)
+    val b = onsets(inc, incFrom, speed)
+    val maxLag = (beatMs / 2 / 5).toInt().coerceAtLeast(1)
+    // In 4 s pieces across the blend: the lag of each piece where both songs have drums and the
+    // kicks clearly meet at one lag; the median of those.
+    val seg = 800
+    val lags = ArrayList<Int>()
+    var from = maxLag
+    while (from + seg + maxLag <= n) {
+      var best = 0
+      var bestScore = 0.0
+      var total = 0.0
+      for (lag in -maxLag..maxLag) {
+        var sc = 0.0
+        for (k in from until from + seg) sc += a[k] * b[k + lag]
+        total += sc
+        if (sc > bestScore) {
+          bestScore = sc
+          best = lag
+        }
+      }
+      val mean = total / (2 * maxLag + 1)
+      if (bestScore > 1e-6 && bestScore >= 1.3 * mean) lags += best
+      from += seg / 2
+    }
+    if (lags.size < 2) return null
+    lags.sort()
+    return lags[lags.size / 2] * 5.0
+  }
 }

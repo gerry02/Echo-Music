@@ -61,5 +61,7 @@ tasks.withType<Test>().configureEach {
     providers.gradleProperty(key).orNull?.let { key to it }
   }
   bench.forEach { (key, value) -> systemProperty(key, value) }
+  // Long techno tracks decoded whole (twice: 48 and 44.1 kHz) for the bench.
+  maxHeapSize = "4g"
   if (bench.isNotEmpty()) outputs.upToDateWhen { false }
 }
