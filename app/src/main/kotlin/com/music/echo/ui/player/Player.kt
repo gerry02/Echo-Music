@@ -335,7 +335,7 @@ fun BottomSheetPlayer(
     if (isLanRemote) (lanRemoteMediaMetadata ?: localMediaMetadata) else localMediaMetadata
   val isEpisode =
     mediaMetadata?.let { metadata ->
-      val durationMs = maxOf(playerConnection.player.duration, metadata.duration * 1000L)
+      val durationMs = maxOf(playerConnection.displayDuration, metadata.duration * 1000L)
       PodcastProgress.get(metadata.id) != null ||
         PodcastProgress.isEpisode(metadata, durationMs) ||
         metadata.musicVideoType == MUSIC_VIDEO_TYPE_PODCAST_EPISODE ||
@@ -379,6 +379,7 @@ fun BottomSheetPlayer(
   val isPlaying by playerConnection.isPlaying.collectAsState()
   val isCrossfading by playerConnection.isCrossfading.collectAsState()
   val isAutomixing by playerConnection.isAutomixing.collectAsState()
+  val mixOn by playerConnection.service.mixOn.collectAsState()
   val automixDebug by playerConnection.automixDebugInfo.collectAsState()
   val automixDebugOverlayEnabled by
     rememberPreference(echo.music.iad1tya.constants.AutomixDebugOverlayKey, false)
@@ -590,6 +591,20 @@ fun BottomSheetPlayer(
               .padding(6.dp)
         ) {
           Text("AUTOMIX  ${dbg.status}", style = mono, color = Color.White)
+          dbg.lastVerdict?.let { verdict ->
+            // How the last transition went: green beat match, amber smooth, red fallback.
+            val verdictColor =
+              when (dbg.lastVerdictLevel) {
+                echo.music.iad1tya.playback.MusicService.AutomixDebugInfo.VERDICT_BEAT_MATCH -> Color(0xFF69F0AE)
+                echo.music.iad1tya.playback.MusicService.AutomixDebugInfo.VERDICT_FALLBACK -> Color(0xFFFF5252)
+                else -> Color(0xFFFFD740)
+              }
+            Text(
+              "last: $verdict",
+              style = mono.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
+              color = verdictColor,
+            )
+          }
           Text(
             "out: ${dbg.outBpm?.let { "%.1f bpm".format(it) } ?: "—"}" +
               (dbg.outConfidence?.let { "  conf %.2f".format(it) } ?: "") +
@@ -610,7 +625,8 @@ fun BottomSheetPlayer(
             Text(
               "mix @ ${makeTimeString(dbg.triggerTimeMs)} (in ${remainingS}s)" +
                 (dbg.incomingStartMs?.let { "  from ${makeTimeString(it)}" } ?: "") +
-                (dbg.tempoRatio?.let { "  ×%.3f".format(it) } ?: ""),
+                (dbg.tempoRatio?.let { "  ×%.3f".format(it) } ?: "") +
+                (dbg.phaseErrorMs?.let { "  phase ${it}ms" } ?: ""),
               style = mono,
               color = Color.White.copy(alpha = 0.85f),
             )
@@ -836,7 +852,7 @@ fun BottomSheetPlayer(
     try {
       val playerDurationSec =
         try {
-          playerConnection.player.duration.takeIf { it > 0 }?.div(1000L)
+          playerConnection.displayDuration.takeIf { it > 0 }?.div(1000L)
         } catch (e: Exception) {
           null
         }
@@ -988,7 +1004,7 @@ fun BottomSheetPlayer(
       while (isActive) {
         sleepTimerTimeLeft =
           if (playerConnection.service.sleepTimer.pauseWhenSongEnd) {
-            playerConnection.player.duration - playerConnection.player.currentPosition
+            playerConnection.displayDuration - playerConnection.displayPosition
           } else {
             playerConnection.service.sleepTimer.triggerTime - System.currentTimeMillis()
           }
@@ -1094,11 +1110,11 @@ fun BottomSheetPlayer(
       while (isActive) {
         delay(200)
         if (sliderPosition == null) {
-          position = playerConnection.player.currentPosition
+          position = playerConnection.displayPosition
           duration =
             echo.music.iad1tya.playback.PlaybackCutoffGuard.computeEffectiveDuration(
               mediaMetadata?.duration,
-              playerConnection.player.duration,
+              playerConnection.displayDuration,
             )
         }
       }
@@ -1107,11 +1123,11 @@ fun BottomSheetPlayer(
 
   LaunchedEffect(playbackState, mediaMetadata?.id, isLanRemote) {
     if (!isCasting && !isLanRemote) {
-      position = playerConnection.player.currentPosition
+      position = playerConnection.displayPosition
       duration =
         echo.music.iad1tya.playback.PlaybackCutoffGuard.computeEffectiveDuration(
           mediaMetadata?.duration,
-          playerConnection.player.duration,
+          playerConnection.displayDuration,
         )
     }
   }
@@ -2598,6 +2614,41 @@ fun BottomSheetPlayer(
             )
           }
 
+          if (mixOn) {
+            // This listening plays as a Mix (started with the Mix button or the queue's switch).
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+              modifier =
+                Modifier.clip(RoundedCornerShape(4.dp))
+                  .background(TextBackgroundColor.copy(alpha = 0.08f))
+                  .border(
+                    width = 0.5.dp,
+                    color = TextBackgroundColor.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(4.dp),
+                  )
+                  .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+              Icon(
+                painter = painterResource(R.drawable.graphic_eq),
+                contentDescription = null,
+                tint = TextBackgroundColor.copy(alpha = 0.8f),
+                modifier = Modifier.size(12.dp),
+              )
+              Text(
+                text = stringResource(R.string.mix_source).uppercase(),
+                style =
+                  MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                  ),
+                color = TextBackgroundColor.copy(alpha = 0.8f),
+                maxLines = 1,
+              )
+            }
+          }
+
           if (sleepTimerEnabled || shouldShowCodecBox) {
             Box(
               modifier =
@@ -2830,9 +2881,9 @@ fun BottomSheetPlayer(
                   echo.music.iad1tya.playback.seekButtonTarget(
                     if (isCasting) castPosition
                     else if (isLanRemote) lanRemotePosition
-                    else playerConnection.player.currentPosition,
+                    else playerConnection.displayPosition,
                     if (isCasting) castDuration
-                    else if (isLanRemote) lanRemoteDuration else playerConnection.player.duration,
+                    else if (isLanRemote) lanRemoteDuration else playerConnection.displayDuration,
                     offsetMs,
                   )
                 )
@@ -2850,10 +2901,10 @@ fun BottomSheetPlayer(
                 val currentPosition =
                   if (isCasting) castPosition
                   else if (isLanRemote) lanRemotePosition
-                  else playerConnection.player.currentPosition
+                  else playerConnection.displayPosition
                 val currentDuration =
                   if (isCasting) castDuration
-                  else if (isLanRemote) lanRemoteDuration else playerConnection.player.duration
+                  else if (isLanRemote) lanRemoteDuration else playerConnection.displayDuration
                 playerConnection.seekTo(
                   echo.music.iad1tya.playback.seekButtonTarget(
                     currentPosition,
@@ -2873,10 +2924,10 @@ fun BottomSheetPlayer(
             val seekBy: (Long) -> Unit = { offsetMs ->
               val currentPosition =
                 if (isCasting) castPosition
-                else if (isLanRemote) lanRemotePosition else playerConnection.player.currentPosition
+                else if (isLanRemote) lanRemotePosition else playerConnection.displayPosition
               val currentDuration =
                 if (isCasting) castDuration
-                else if (isLanRemote) lanRemoteDuration else playerConnection.player.duration
+                else if (isLanRemote) lanRemoteDuration else playerConnection.displayDuration
               playerConnection.seekTo(
                 echo.music.iad1tya.playback.seekButtonTarget(
                   currentPosition,
