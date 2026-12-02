@@ -25,7 +25,7 @@ import timber.log.Timber
 object BeatAnalyzer {
 
   /** Bumped when the analysis changes so stored rows are redone once. */
-  const val VERSION = 7
+  const val VERSION = 8
 
   data class Result(
     val bpm: Float,
@@ -57,6 +57,8 @@ object BeatAnalyzer {
     val firstVocalMs: Long? = null,
     /** Where the last voice ends, when the end was analysed for it. */
     val lastVocalMs: Long? = null,
+    /** The whole song's sections, encoded ([SongStructure.encode]), when all of it was read. */
+    val sections: String? = null,
   )
 
   /** Decoded parts of a song, positions in ms from its start. */
@@ -294,19 +296,39 @@ object BeatAnalyzer {
         } else null
       if (shouldCancel()) return null
 
-      return analyzePcm(
-        Windows(
-          durationMs = durationUs / 1000,
-          middle = middle?.first,
-          middleStartMs = middle?.second ?: 0L,
-          head = head?.first,
-          headStartMs = head?.second ?: 0L,
-          tail = tail?.first,
-          tailStartMs = tail?.second ?: 0L,
-          note = notes.joinToString("; "),
-        ),
-        knownBpm,
-      )
+      val result =
+        analyzePcm(
+          Windows(
+            durationMs = durationUs / 1000,
+            middle = middle?.first,
+            middleStartMs = middle?.second ?: 0L,
+            head = head?.first,
+            headStartMs = head?.second ?: 0L,
+            tail = tail?.first,
+            tailStartMs = tail?.second ?: 0L,
+            note = notes.joinToString("; "),
+          ),
+          knownBpm,
+        ) ?: return null
+      // The whole song once more, only its loudness per band: its sections, on the grid just found.
+      if (!(wantHead && wantMiddle && wantTail) || tail == null || result.bpm <= 0f) return result
+      val sections =
+        runCatching {
+            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            if (extractor.sampleTime !in 0..1_000_000L) return@runCatching null
+            var features: SongStructure.Features? = null
+            val ok =
+              decodeEach(extractor, format, shouldCancel) { mono, rate ->
+                (features ?: SongStructure.Features(rate).also { features = it }).add(mono)
+              }
+            val f = features
+            if (!ok || f == null) return@runCatching null
+            val anchor = (result.headAnchorMs ?: result.downbeatOffsetMs ?: result.firstBeatOffsetMs).toDouble()
+            SongStructure.analyze(f, result.bpm, anchor, durationUs / 1000)?.let(SongStructure::encode)
+          }
+          .onFailure { Timber.tag(TAG).d("Sections not measured (%s)", it.message) }
+          .getOrNull()
+      return result.copy(sections = sections)
     } catch (e: Exception) {
       Timber.tag(TAG).w(e, "Beat analysis failed")
       return null
@@ -764,6 +786,75 @@ object BeatAnalyzer {
     val ms = windowStartMs + (lastLoud + 1).toLong() * ENERGY_BLOCK_MS
     if (durationMs - ms < 3_000) return null
     return max(ms, durationMs - MAX_OUTRO_CUT_MS)
+  }
+
+  /**
+   * Decodes the rest of the stream, handing each chunk over as mono with its rate, nothing kept.
+   * False when it stopped early.
+   */
+  private fun decodeEach(
+    extractor: MediaExtractor,
+    format: MediaFormat,
+    shouldCancel: () -> Boolean,
+    onChunk: (FloatArray, Int) -> Unit,
+  ): Boolean {
+    val mime = format.getString(MediaFormat.KEY_MIME) ?: return false
+    val codec = MediaCodec.createDecoderByType(mime)
+    try {
+      codec.configure(format, null, null, 0)
+      codec.start()
+      var inputDone = false
+      val info = MediaCodec.BufferInfo()
+      while (true) {
+        if (shouldCancel()) return false
+        if (!inputDone) {
+          val inIndex = codec.dequeueInputBuffer(10_000)
+          if (inIndex >= 0) {
+            val buffer = codec.getInputBuffer(inIndex)!!
+            val size = extractor.readSampleData(buffer, 0)
+            if (size < 0) {
+              codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+              inputDone = true
+            } else {
+              codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
+              extractor.advance()
+            }
+          }
+        }
+        val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+        if (outIndex >= 0) {
+          if (info.size > 0) {
+            val outFormat = codec.outputFormat
+            val channels = outFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            val rate = outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val buf = codec.getOutputBuffer(outIndex)!!
+            buf.position(info.offset)
+            buf.limit(info.offset + info.size)
+            buf.order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val shorts = buf.asShortBuffer()
+            val frames = shorts.remaining() / channels
+            val mono = FloatArray(frames)
+            for (f in 0 until frames) {
+              var acc = 0f
+              for (c in 0 until channels) acc += shorts.get(f * channels + c) / 32768f
+              mono[f] = acc / channels
+            }
+            onChunk(mono, rate)
+          }
+          val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+          codec.releaseOutputBuffer(outIndex, false)
+          if (end) return true
+        }
+      }
+    } catch (e: Exception) {
+      Timber.tag(TAG).d("Whole-song decode stopped (%s)", e.message)
+      return false
+    } finally {
+      try {
+        codec.stop()
+      } catch (_: Exception) {}
+      codec.release()
+    }
   }
 
   private fun decodeMono(

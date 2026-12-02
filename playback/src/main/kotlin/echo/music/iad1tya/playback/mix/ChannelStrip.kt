@@ -8,15 +8,25 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * One song's side of the mixer, like a DJ mixer's channel: gain, a low-shelf bass cut, and
- * high-pass / low-pass sweeps. Settings ease per sample toward their targets, and the swept
- * filters are topology-preserving state-variable filters (Zavalishin), so nothing clicks while
- * they move. Same sound as the two-player blend's filters, on float samples inside the mixer.
+ * One song's side of the mixer, like a DJ mixer's channel: gain, a 3-band kill EQ, and high-pass /
+ * low-pass sweeps. Settings ease per sample toward their targets, and the swept filters are
+ * topology-preserving state-variable filters (Zavalishin), so nothing clicks while they move.
+ *
+ * The EQ is a DJ isolator, as in Mixxx's Linkwitz-Riley EQ (GPL-2.0-or-later; the design, not its
+ * code): 4th-order Linkwitz-Riley crossovers at 246 Hz and 2.5 kHz split the song in three bands
+ * that sum back flat (the low band through the upper crossover's all-pass), each band with its own
+ * gain down to silence. The EQ is only switched in while a band is cut, eased in and out, so the
+ * song is untouched the rest of the time.
  */
 class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
   /** Targets, set once per block from [echo.music.iad1tya.playback.crossfade.AutomixPlanner.mixAt]. */
   var gain = 0f
+  /** Low band (below ~250 Hz: kick, bass) cut, 0 (open) .. 1 (killed). */
   var bassCut = 0f
+  /** Mid band (vocals, leads) cut, 0..1. */
+  var midCut = 0f
+  /** High band (above ~2.5 kHz: hats, cymbals, sibilance) cut, 0..1. */
+  var highCut = 0f
   var highPass = 0f
   var lowPass = 0f
   /**
@@ -41,22 +51,22 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
 
   private var curGain = 0f
   private var curBass = 0f
+  private var curMid = 0f
+  private var curHigh = 0f
+  /** How much of the EQ path is heard (0: the dry song, exactly). */
+  private var curEq = 0f
   private var curHp = 0f
   private var curLp = 0f
   private var initialized = false
 
   private val ease = (1000.0 / (EASE_MS * sampleRate)).toFloat().coerceIn(0f, 1f)
 
-  // Bass shelf, fixed coefficients (only its wet amount moves).
-  private val b0: Double
-  private val b1: Double
-  private val b2: Double
-  private val a1: Double
-  private val a2: Double
-  private val x1 = DoubleArray(channels)
-  private val x2 = DoubleArray(channels)
-  private val y1 = DoubleArray(channels)
-  private val y2 = DoubleArray(channels)
+  // The isolator: Linkwitz-Riley 4 (two Butterworth biquads) low/high at each crossover, per channel.
+  private val lowLp = Array(channels) { arrayOf(Biquad.lowPass(sampleRate, LOW_HZ), Biquad.lowPass(sampleRate, LOW_HZ)) }
+  private val lowHp = Array(channels) { arrayOf(Biquad.highPass(sampleRate, LOW_HZ), Biquad.highPass(sampleRate, LOW_HZ)) }
+  private val highLp = Array(channels) { arrayOf(Biquad.lowPass(sampleRate, HIGH_HZ), Biquad.lowPass(sampleRate, HIGH_HZ)) }
+  private val highHp = Array(channels) { arrayOf(Biquad.highPass(sampleRate, HIGH_HZ), Biquad.highPass(sampleRate, HIGH_HZ)) }
+  private val lowAp = Array(channels) { Biquad.allPass(sampleRate, HIGH_HZ) }
 
   private var hpA1 = 1.0
   private var hpA2 = 0.0
@@ -71,21 +81,6 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
   private var countdown = 0
 
   init {
-    val aVal = sqrt(10.0.pow(MAX_DUCK_DB / 20.0))
-    val omega = 2.0 * PI * SHELF_HZ / sampleRate
-    val sinOmega = sin(omega)
-    val cosOmega = cos(omega)
-    val alpha = sinOmega / 2.0 * sqrt(2.0)
-    val sqrtA = sqrt(aVal)
-    val ap = aVal + 1.0
-    val am = aVal - 1.0
-    val t = 2.0 * sqrtA * alpha
-    val a0 = ap + am * cosOmega + t
-    b0 = aVal * (ap - am * cosOmega + t) / a0
-    b1 = 2.0 * aVal * (am - ap * cosOmega) / a0
-    b2 = aVal * (ap - am * cosOmega - t) / a0
-    a1 = -2.0 * (am + ap * cosOmega) / a0
-    a2 = (ap + am * cosOmega - t) / a0
     updateCoefficients()
   }
 
@@ -93,6 +88,9 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
   fun snap() {
     curGain = gain
     curBass = bassCut
+    curMid = midCut
+    curHigh = highCut
+    curEq = if (eqWanted) 1f else 0f
     curHp = highPass
     curLp = lowPass
     curEcho = echo
@@ -109,6 +107,9 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
     for (f in 0 until frames) {
       curGain += (gain - curGain) * ease
       curBass += (bassCut - curBass) * ease
+      curMid += (midCut - curMid) * ease
+      curHigh += (highCut - curHigh) * ease
+      curEq += ((if (eqWanted) 1f else 0f) - curEq) * eqEase
       curHp += (highPass - curHp) * ease
       curLp += (lowPass - curLp) * ease
       curEcho += (echo - curEcho) * ease
@@ -120,12 +121,20 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
       val lpWet = (curLp * 20f).coerceAtMost(1f).toDouble()
       for (c in 0 until channels) {
         val x = src[srcOffset + f * channels + c].toDouble()
-        val shelf = b0 * x + b1 * x1[c] + b2 * x2[c] - a1 * y1[c] - a2 * y2[c]
-        x2[c] = x1[c]
-        x1[c] = x
-        y2[c] = y1[c]
-        y1[c] = shelf
-        var v = x + (shelf - x) * curBass
+        var v = x
+        if (curEq > EQ_OFF) {
+          // Three bands that sum back to the song (all-passed), each with its gain.
+          val lo = lowAp[c].run(lowLp[c][1].run(lowLp[c][0].run(x)))
+          val rest = lowHp[c][1].run(lowHp[c][0].run(x))
+          val mid = highLp[c][1].run(highLp[c][0].run(rest))
+          val hi = highHp[c][1].run(highHp[c][0].run(rest))
+          val eq = lo * (1 - curBass) + mid * (1 - curMid) + hi * (1 - curHigh)
+          v = x + (eq - x) * curEq
+        } else if (eqRunning[c]) {
+          eqRunning[c] = false
+          resetEq(c)
+        }
+        if (curEq > EQ_OFF) eqRunning[c] = true
         // High-pass.
         run {
           val v3 = v - hpIc2[c]
@@ -159,6 +168,21 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
     }
   }
 
+  /** The EQ is heard only while a band is cut (and eased out after). */
+  private val eqWanted: Boolean
+    get() = bassCut > 0.001f || midCut > 0.001f || highCut > 0.001f
+
+  private val eqEase = (1000.0 / (EQ_EASE_MS * sampleRate)).toFloat().coerceIn(0f, 1f)
+  private val eqRunning = BooleanArray(channels)
+
+  private fun resetEq(c: Int) {
+    lowLp[c].forEach { it.reset() }
+    lowHp[c].forEach { it.reset() }
+    highLp[c].forEach { it.reset() }
+    highHp[c].forEach { it.reset() }
+    lowAp[c].reset()
+  }
+
   private fun updateCoefficients() {
     val nyq = sampleRate * 0.45
     val hpHz = MIN_HP_HZ * (MAX_HP_HZ / MIN_HP_HZ).pow(curHp.toDouble())
@@ -175,13 +199,66 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
 
   companion object {
     private const val EASE_MS = 15.0
-    private const val SHELF_HZ = 150.0
-    private const val MAX_DUCK_DB = -10.0
+    /** Crossovers of the isolator (Mixxx's defaults). */
+    private const val LOW_HZ = 246.0
+    private const val HIGH_HZ = 2_484.0
+    /** How long the EQ takes to come in or go out (the all-pass phase shift is not heard). */
+    private const val EQ_EASE_MS = 40.0
+    private const val EQ_OFF = 0.0005f
     private const val MIN_HP_HZ = 20.0
     private const val MAX_HP_HZ = 900.0
     private const val MAX_LP_HZ = 20_000.0
     private const val MIN_LP_HZ = 700.0
     private const val SVF_K = 1.4142135623730951
     private const val UPDATE_SAMPLES = 32
+  }
+}
+
+/** A transposed direct form II biquad (RBJ cookbook coefficients). */
+internal class Biquad(
+  private val b0: Double,
+  private val b1: Double,
+  private val b2: Double,
+  private val a1: Double,
+  private val a2: Double,
+) {
+  private var z1 = 0.0
+  private var z2 = 0.0
+
+  fun run(x: Double): Double {
+    val y = b0 * x + z1
+    z1 = b1 * x - a1 * y + z2
+    z2 = b2 * x - a2 * y
+    return y
+  }
+
+  fun reset() {
+    z1 = 0.0
+    z2 = 0.0
+  }
+
+  companion object {
+    private const val Q = 0.7071067811865476
+
+    private fun make(rate: Int, hz: Double, kind: Int): Biquad {
+      val w = 2.0 * PI * hz / rate
+      val cw = cos(w)
+      val alpha = sin(w) / (2.0 * Q)
+      val a0 = 1.0 + alpha
+      val b =
+        when (kind) {
+          0 -> doubleArrayOf((1 - cw) / 2, 1 - cw, (1 - cw) / 2)
+          1 -> doubleArrayOf((1 + cw) / 2, -(1 + cw), (1 + cw) / 2)
+          else -> doubleArrayOf(1 - alpha, -2 * cw, 1 + alpha)
+        }
+      return Biquad(b[0] / a0, b[1] / a0, b[2] / a0, -2 * cw / a0, (1 - alpha) / a0)
+    }
+
+    fun lowPass(rate: Int, hz: Double) = make(rate, hz, 0)
+
+    fun highPass(rate: Int, hz: Double) = make(rate, hz, 1)
+
+    /** The 2nd-order all-pass a Linkwitz-Riley 4 low + high sum to. */
+    fun allPass(rate: Int, hz: Double) = make(rate, hz, 2)
   }
 }

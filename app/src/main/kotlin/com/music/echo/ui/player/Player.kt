@@ -369,6 +369,7 @@ fun BottomSheetPlayer(
   val isPlaying by playerConnection.isPlaying.collectAsState()
   val isCrossfading by playerConnection.isCrossfading.collectAsState()
   val isAutomixing by playerConnection.isAutomixing.collectAsState()
+  val mixOn by playerConnection.service.mixOn.collectAsState()
   val automixDebug by playerConnection.automixDebugInfo.collectAsState()
   val automixDebugOverlayEnabled by
     rememberPreference(echo.music.iad1tya.constants.AutomixDebugOverlayKey, false)
@@ -2552,6 +2553,41 @@ fun BottomSheetPlayer(
               bitDepth = bestBits,
               uacVersion = caps.uacVersion,
             )
+          }
+
+          if (mixOn) {
+            // This listening plays as a Mix (started with the Mix button or the queue's switch).
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+              modifier =
+                Modifier.clip(RoundedCornerShape(4.dp))
+                  .background(TextBackgroundColor.copy(alpha = 0.08f))
+                  .border(
+                    width = 0.5.dp,
+                    color = TextBackgroundColor.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(4.dp),
+                  )
+                  .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+              Icon(
+                painter = painterResource(R.drawable.graphic_eq),
+                contentDescription = null,
+                tint = TextBackgroundColor.copy(alpha = 0.8f),
+                modifier = Modifier.size(12.dp),
+              )
+              Text(
+                text = stringResource(R.string.mix_source).uppercase(),
+                style =
+                  MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                  ),
+                color = TextBackgroundColor.copy(alpha = 0.8f),
+                maxLines = 1,
+              )
+            }
           }
 
           if (sleepTimerEnabled || shouldShowCodecBox) {

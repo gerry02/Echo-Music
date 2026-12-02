@@ -624,6 +624,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
 
   /** Mix pressed: the next queue to start is the mixed one ([startMixSession]). */
   @Volatile private var mixStartPending: Boolean? = null
+  /** When Mix was pressed: a press no queue followed is forgotten (see [MIX_PENDING_MS]). */
+  private var mixStartPendingAt = 0L
 
   /** Whether the queue playing now is mixed, and whether it picks the best next song. */
   val mixOn = MutableStateFlow(false)
@@ -635,7 +637,27 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
    */
   fun startMixSession(pickBest: Boolean) {
     mixStartPending = pickBest
+    val at = android.os.SystemClock.elapsedRealtime()
+    mixStartPendingAt = at
     playerMixSinks.values.forEach { it.mixMode = true }
+    // A press that started no new queue (the same playlist already playing, a load that failed)
+    // must not stay armed: the next queue the user starts, minutes later, would play mixed (and
+    // only from YouTube). Mix on the queue playing now, if it is the one Mix was pressed on, is
+    // the queue sheet's switch.
+    scope.launch {
+      delay(MIX_PENDING_MS)
+      if (mixStartPending != null && mixStartPendingAt == at) {
+        mixStartPending = null
+        automixLog("mix: Mix was pressed but no queue started, forgotten")
+        applyMixState()
+      }
+    }
+  }
+
+  /** The queue becomes [next] (its own continuation, like the radio after a playlist): a mix goes on. */
+  private fun continueQueueAs(next: Queue) {
+    if (mixQueue != null && mixQueue === currentQueue) mixQueue = next
+    currentQueue = next
   }
 
   /** The queue sheet's switches, for the queue playing now. */
@@ -1545,7 +1567,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     // The mix follows the queue it was started with (see startMixSession).
     activeQueue.collect(scope) { queue ->
       mixStartPending?.let { pick ->
-        if (queue !is EmptyQueue) {
+        if (queue !is EmptyQueue && android.os.SystemClock.elapsedRealtime() - mixStartPendingAt <= MIX_PENDING_MS) {
           mixQueue = queue
           mixPickBest.value = pick
           mixStartPending = null
@@ -1756,6 +1778,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
    * longer owns the player, so it must not append its next pages to them.
    */
   internal fun releaseQueueToSession() {
+    // A controller (Android Auto, a voice request) starts its own queue: not the mixed one.
+    mixQueue = null
     queueTakenOver = true
     automixItems.value = emptyList()
     loadMoreJob?.cancel()
@@ -2760,7 +2784,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         queueGeneration++
         loadMoreJob?.cancel()
         loadMoreJob = null
-        currentQueue = radioQueue
+        continueQueueAs(radioQueue)
       } catch (e: Exception) {
 
         try {
@@ -3672,7 +3696,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         val newItems = items.filter { it.mediaId !in queued }
         if (newItems.isEmpty()) return@launch
         player.addMediaItems(newItems)
-        currentQueue = radioQueue
+        continueQueueAs(radioQueue)
         if (player.shuffleModeEnabled) {
           applyShuffleOrder(
             player.currentMediaItemIndex,
@@ -6003,10 +6027,12 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           // What was heard, not what was planned: how long both songs actually sounded together.
           val heardMs = engine.bothAudibleMs
           // An echo out lays nothing over: its repeats ring over the next song by design.
-          val echo = plan.transition.style == AutomixPlanner.Style.ECHO_OUT
+          // Nor does a cut or a roll: one song after the other, on the beat.
+          val style = plan.transition.style
+          val echo = style == AutomixPlanner.Style.ECHO_OUT || style == AutomixPlanner.Style.CUT || style == AutomixPlanner.Style.LOOP_ROLL
           val whole = echo || heardMs >= plan.overlapMs / 2
           reportVerdict(
-            (if (!whole) "FALLBACK cut short: " else if (echo) "ECHO OUT ok: " else if (plan.isBeatMatch) "BEAT MATCH ok (one clock): " else "SMOOTH mix (one clock): ") +
+            (if (!whole) "FALLBACK cut short: " else if (echo) "$style ok: " else if (plan.isBeatMatch) "BEAT MATCH ok (one clock): " else "SMOOTH mix (one clock): ") +
               "both songs heard together %.1f s of a %.1f s blend; ${engine.note}".format(heardMs / 1000.0, plan.overlapMs / 1000.0),
             when {
               !whole -> AutomixDebugInfo.VERDICT_FALLBACK
@@ -6336,6 +6362,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         keyIsMinor = entity.keyIsMinor,
         firstVocalMs = entity.firstVocalMs,
         lastVocalMs = entity.lastVocalMs,
+        sections = echo.music.iad1tya.playback.audio.SongStructure.decode(entity.sections),
       )
   }
 
@@ -6600,7 +6627,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     automixLog(
       "analysis $mediaId: " +
         (result?.let {
-          "%.2f bpm conf %.2f beat %d bar %s headBar %s tailBar %s mixIn %s mixOut %s sound %s..%s dur %d key %s%s complete %s; %s"
+          "%.2f bpm conf %.2f beat %d bar %s headBar %s tailBar %s mixIn %s mixOut %s sound %s..%s dur %d key %s%s complete %s; %s; sections %s"
             .format(
               it.bpm,
               it.confidence,
@@ -6617,6 +6644,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
               if (it.keyIsMinor == true) "m" else "",
               dataComplete,
               it.phaseNote,
+              it.sections ?: "none",
             )
         } ?: "failed (complete=$dataComplete)")
     )
@@ -6644,6 +6672,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           analyzedDurationMs = it.durationMs.takeIf { d -> d > 0 },
           firstVocalMs = it.firstVocalMs,
           lastVocalMs = it.lastVocalMs,
+          sections = it.sections,
         )
       }
         ?: BeatInfoEntity(
@@ -7085,6 +7114,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     /** Beats after the blend over which the engine brings the next song back to its own tempo. */
     private const val MIX_EASE_BEATS = 8
     private const val ANALYSIS_QUEUE_MAX = 300
+    /** How long a Mix press waits for its queue to start. */
+    private const val MIX_PENDING_MS = 10_000L
     private const val ANALYSIS_LOW_BATTERY_PERCENT = 20
     /** Blend progress from which the screen shows the next song. */
     private const val MIX_SHOW_NEXT_AT = 0.5f

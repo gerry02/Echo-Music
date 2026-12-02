@@ -36,4 +36,6 @@ data class BeatInfoEntity(
   @ColumnInfo(defaultValue = "NULL") val firstVocalMs: Long? = null,
   /** Where the last voice ends. */
   @ColumnInfo(defaultValue = "NULL") val lastVocalMs: Long? = null,
+  /** The song's sections (intro, drops, breakdowns, outro), encoded; see SongStructure. */
+  @ColumnInfo(defaultValue = "NULL") val sections: String? = null,
 )

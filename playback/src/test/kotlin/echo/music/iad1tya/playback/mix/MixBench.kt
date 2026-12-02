@@ -2,6 +2,7 @@ package echo.music.iad1tya.playback.mix
 
 import echo.music.iad1tya.playback.audio.BeatAnalyzer
 import echo.music.iad1tya.playback.audio.MonoPcm
+import echo.music.iad1tya.playback.audio.SongStructure
 import echo.music.iad1tya.playback.crossfade.AutomixPlanner
 import java.io.File
 import java.io.RandomAccessFile
@@ -47,22 +48,29 @@ class MixBench {
 
     val ra = analyze(a) ?: error("A: analysis failed")
     val rb = analyze(b) ?: error("B: analysis failed")
+    val sa = sectionsOf(a, ra)
+    val sb = sectionsOf(b, rb)
+    log("A sections: " + (sa?.joinToString("  ") { "%s %s-%s".format(it.kind, mmss(it.startMs), mmss(it.endMs)) } ?: "none"))
+    log("B sections: " + (sb?.joinToString("  ") { "%s %s-%s".format(it.kind, mmss(it.startMs), mmss(it.endMs)) } ?: "none"))
     log("A analysis: %.2f bpm conf %.2f tailBar %s mixOut %s end %s last voice %s; %s".format(ra.bpm, ra.confidence, ra.tailAnchorMs, ra.mixOutPointMs, ra.lastSoundMs, ra.lastVocalMs, ra.phaseNote))
     log("B analysis: %.2f bpm conf %.2f headBar %s mixIn %s start %s first voice %s; %s".format(rb.bpm, rb.confidence, rb.headAnchorMs, rb.mixInPointMs, rb.firstSoundMs, rb.firstVocalMs, rb.phaseNote))
 
     val easeMs = 4_000L
     val plan =
       AutomixPlanner.plan(
-        track(ra, aMs),
-        track(rb, bMs),
+        track(ra, aMs, sa),
+        track(rb, bMs, sb),
         positionMs = 0,
         fadeMs = 8_000,
         tailRoomMs = 7_000L,
+        force = System.getProperty("mix.style")?.let { AutomixPlanner.Style.valueOf(it) },
       ) ?: error("no plan")
     log(
       "plan: ${plan.reason}: mix at %.2f s for %.1f s, B from %.2f s at x%.4f, bass swap at %.2f"
         .format(plan.triggerMs / 1000.0, plan.overlapMs / 1000.0, plan.incomingStartMs / 1000.0, plan.incomingSpeed, plan.bassSwapAt)
     )
+    plan.outLoop?.let { l -> log("outgoing loop up to %.2f s: %s".format(l.endMs / 1000.0, l.pieces.joinToString { "%.0f ms x%d".format(it.lenMs, it.repeats) })) }
+    plan.inLoop?.let { l -> log("next song's loop up to %.2f s: %s".format(l.endMs / 1000.0, l.pieces.joinToString { "%.0f ms x%d".format(it.lenMs, it.repeats) })) }
 
     val engine = MixEngine(rate)
     val bStart = plan.incomingStartMs * rate / 1000
@@ -77,6 +85,11 @@ class MixBench {
     var f = from
     val aFrames = a.size / 2
     while (!engine.handoverDue && f < aFrames) {
+      if (engine.holdingPlayer) {
+        // The outgoing loop: the player waits, the engine plays it.
+        out.add(engine.processHeld(BLOCK))
+        continue
+      }
       val n = minOf(BLOCK, aFrames - f)
       out.add(engine.processOutgoing(a.copyOfRange(f * 2, (f + n) * 2), n, f.toLong()))
       f += n
@@ -151,10 +164,41 @@ class MixBench {
 
   }
 
+  /** -Pmix.structure=<file or folder>: the sections of each song, to check them by ear. */
+  @Test
+  fun structure() {
+    val path = System.getProperty("mix.structure")
+    assumeTrue("set -Pmix.structure", path != null)
+    val f = File(path!!)
+    val files = if (f.isDirectory) f.listFiles()!!.filter { it.extension.lowercase() in setOf("mp3", "flac", "m4a", "opus") }.sorted() else listOf(f)
+    val out = StringBuilder()
+    for (file in files.take(System.getProperty("mix.max")?.toIntOrNull() ?: 1000)) {
+      val x = decode(file.path)
+      val r = analyze(x) ?: continue
+      val sections = sectionsOf(x, r)
+      val line = "${file.name} (%.1f bpm): ".format(r.bpm) +
+        (sections?.joinToString("  ") { "%s %s-%s (%d)".format(it.kind, mmss(it.startMs), mmss(it.endMs), it.energy) } ?: "none")
+      println(line)
+      out.appendLine(line)
+    }
+    System.getProperty("mix.out")?.let { File(it).writeText(out.toString()) }
+  }
+
+  private fun mmss(ms: Long) = "%d:%04.1f".format(ms / 60_000, ms % 60_000 / 1000.0)
+
+  private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): List<SongStructure.Section>? {
+    val feat = SongStructure.Features(rate)
+    val frames = x.size / 2
+    val mono = FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 }
+    feat.add(mono)
+    val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
+    return SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate)
+  }
+
   private fun keyName(pc: Int?, minor: Boolean?): String =
     pc?.let { listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")[it] + if (minor == true) "m" else "" } ?: "-"
 
-  private fun track(r: BeatAnalyzer.Result, durationMs: Long) =
+  private fun track(r: BeatAnalyzer.Result, durationMs: Long, sections: List<SongStructure.Section>? = null) =
     AutomixPlanner.Track(
       bpm = r.bpm,
       confidence = r.confidence,
@@ -171,6 +215,7 @@ class MixBench {
       keyIsMinor = r.keyIsMinor,
       firstVocalMs = r.firstVocalMs,
       lastVocalMs = r.lastVocalMs,
+      sections = sections,
     )
 
   /** The same windows the phone analyzes: 18 s mid, the first 20 s, the last 30 s. */

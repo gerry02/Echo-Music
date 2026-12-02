@@ -117,7 +117,7 @@ class MusicDatabase(
       SortedSongAlbumMap::class,
       PlaylistSongMapPreview::class,
     ],
-  version = 51,
+  version = 52,
   exportSchema = true,
   autoMigrations =
     [
@@ -159,6 +159,7 @@ class MusicDatabase(
       AutoMigration(from = 48, to = 49),
       AutoMigration(from = 49, to = 50),
       AutoMigration(from = 50, to = 51),
+      AutoMigration(from = 51, to = 52),
     ],
 )
 @TypeConverters(Converters::class)

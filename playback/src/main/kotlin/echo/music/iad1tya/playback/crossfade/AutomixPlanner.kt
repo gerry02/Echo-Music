@@ -1,5 +1,6 @@
 package echo.music.iad1tya.playback.crossfade
 
+import echo.music.iad1tya.playback.audio.SongStructure
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -23,9 +24,9 @@ object AutomixPlanner {
   /** Largest time stretch of the incoming song; beyond it the change of tempo is audible. */
   const val MAX_TEMPO_CHANGE = 0.08f
   const val MIN_CONFIDENCE = 0.3f
-  private const val MAX_BLEND_MS = 24_000.0
+  private const val MAX_BLEND_MS = 32_000.0
   /** A long blend (16 bars) when the outgoing song's outro holds one. */
-  private const val MAX_LONG_BLEND_MS = 34_000.0
+  private const val MAX_LONG_BLEND_MS = 40_000.0
   private const val MIN_BLEND_BEATS = 8
   /** A blend never starts earlier than this before the end, nor in the first 3/4 of a short song. */
   const val MAX_MIX_LEAD_MS = 60_000L
@@ -63,7 +64,37 @@ object AutomixPlanner {
     val firstVocalMs: Long? = null,
     /** Where the last voice ends; null when not known. */
     val lastVocalMs: Long? = null,
+    /** The song's sections (intro, drops, breakdowns, outro), when its whole length was analysed. */
+    val sections: List<SongStructure.Section>? = null,
   ) {
+    /** The first drop (or first full-power phrase) near the start: where its intro ends. */
+    val dropMs: Long?
+      get() =
+        sections
+          ?.firstOrNull { it.kind == SongStructure.Kind.DROP }
+          ?.startMs
+          ?.takeIf { it <= minOf(MAX_DROP_MS, (durationMs * 0.4).toLong()) }
+
+    /** Where the last full-power section ends (the outro or the song's end follows). */
+    val lastPowerEndMs: Long?
+      get() =
+        sections
+          ?.lastOrNull { it.kind == SongStructure.Kind.BODY || it.kind == SongStructure.Kind.DROP }
+          ?.endMs
+          ?.takeIf { it >= durationMs * 0.6 }
+
+    /** The last breakdown, when it comes late enough to leave the song there. */
+    val lateBreakdownMs: Long?
+      get() =
+        sections
+          ?.lastOrNull { it.kind == SongStructure.Kind.BREAKDOWN }
+          ?.startMs
+          ?.takeIf { it >= durationMs * LATE_BREAKDOWN_SHARE }
+
+    /** Starts at full power: no intro to blend over. */
+    val startsHot: Boolean
+      get() = sections?.firstOrNull()?.let { it.kind != SongStructure.Kind.INTRO || it.endMs - it.startMs < 4 * 4 * periodMs } == true
+
     val periodMs: Double
       get() = 60_000.0 / bpm
 
@@ -113,6 +144,27 @@ object AutomixPlanner {
      * the first beat of its bar; the repeats ring out over it. A DJ's echo out.
      */
     ECHO_OUT,
+    /**
+     * Straight from one to the other on the first beat of a phrase: the outgoing song stops on the
+     * one (its last beat ringing a moment, filtered), the next one starts there, often on its drop.
+     */
+    CUT,
+    /**
+     * The outgoing song's last beat rolled in ever shorter loops (a beat, half, a quarter...) while
+     * its bass and highs go, then the next song lands on the one.
+     */
+    LOOP_ROLL,
+  }
+
+  /**
+   * A beat loop: the [Piece]s before song position [endMs] played again, in order, before the song
+   * goes on from [endMs] (on the outgoing song the player waits meanwhile).
+   */
+  data class Loop(val endMs: Double, val pieces: List<Piece>) {
+    data class Piece(val lenMs: Double, val repeats: Int)
+
+    val extraMs: Double
+      get() = pieces.sumOf { it.lenMs * it.repeats }
   }
 
   data class Plan(
@@ -134,10 +186,14 @@ object AutomixPlanner {
     /** Whether the blend filters the songs (high-pass sweeps, bass swap). */
     val filters: Boolean = false,
     val reason: String = "",
+    /** A loop on the outgoing song inside the blend (its length counts in [overlapMs]). */
+    val outLoop: Loop? = null,
+    /** A loop on the next song's intro, to make it last the blend. */
+    val inLoop: Loop? = null,
   )
 
   /** Length of the filtered blend between two songs with a beat that are not beat-synced. */
-  const val FILTERED_BLEND_MS = 12_000L
+  const val FILTERED_BLEND_MS = 16_000L
 
   /**
    * @param positionMs where the outgoing song is now: a plan never starts in the past.
@@ -154,8 +210,15 @@ object AutomixPlanner {
     fadeMs: Long,
     beatSync: Boolean = true,
     tailRoomMs: Long = 0L,
+    /** Only this style if it can be planned (the PC bench, to hear each one). */
+    force: Style? = null,
   ): Plan? {
     val earliest = positionMs + 1_000
+    // Both songs' shapes known: the transition is chosen for the pair among all the styles.
+    if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat && (out.sections != null || force != null)) {
+      choose(out, incoming, earliest, fadeMs, tailRoomMs, force)?.let { return it }
+      if (force != null) return null
+    }
     if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat) {
       val ratio = foldRatio(out.bpm / incoming.bpm)
       // Close tempos: the long blend, the two songs laid over each other.
@@ -166,6 +229,197 @@ object AutomixPlanner {
       // outgoing drums and highs gone before the incoming song is up, so the rhythms never meet.
     }
     return smooth(out, incoming, earliest, fadeMs, beatSync, tailRoomMs)
+  }
+
+  /**
+   * The transition for this pair, the way a DJ picks one: every style that can be placed is
+   * placed, scored, and the best wins.
+   * - A long blend (16 bars, or 32 riding a long outro) when the tempos are close and neither voice
+   *   would sing over the other: the bass swapped on the phrase, highs and mids handed over by EQ.
+   *   When the outgoing song's clean outro is too short for it, its last voice-free bars are looped.
+   * - A loop roll into the next song's drop, for dance songs with a build before their drop.
+   * - A cut on the one, at the end of the outgoing song's last full-power phrase, into the next
+   *   song's drop (or first bar): for songs that start hot, voices to the end, keys that clash.
+   * - An echo out: the last beat of the phrase rings out (thin, no bass) over the next song's one.
+   * - The filtered fade, for tempos far apart.
+   */
+  private fun choose(out: Track, incoming: Track, earliest: Long, fadeMs: Long, tailRoomMs: Long, force: Style?): Plan? {
+    val ratio = foldRatio(out.bpm / incoming.bpm)
+    val closeTempo = abs(ratio - 1f) <= MAX_TEMPO_CHANGE
+    val keys = keysCompatible(out, incoming)
+    val candidates = ArrayList<Pair<Plan, Float>>()
+    fun add(plan: Plan?, score: Float, why: String) {
+      if (plan != null) candidates += plan.copy(reason = "${plan.reason}: $why") to score
+    }
+    if (closeTempo) {
+      val blend = beatMatch(out, incoming, ratio, earliest, tailRoomMs)
+      val clean = blend?.let { blendIsClean(out, incoming, it) } ?: false
+      add(blend, if (clean) 3f + (if (keys == true) 0.5f else 0f) else 1.2f, if (clean) "no voices over each other" else "voices would meet")
+      if (!clean) {
+        add(loopedBlend(out, incoming, ratio, earliest, tailRoomMs), 2.9f, "the clean outro looped to make room")
+        add(breakdownBlend(out, incoming, ratio, earliest, tailRoomMs), 2.6f, "over the last breakdown, the next drop at its end")
+        add(echoOut(out, incoming, ratio, earliest, tailRoomMs), 2.0f, "voices to the end")
+      }
+      // Short, showy transitions sounded rushed to the user: only when asked for (the PC bench).
+      if (force == Style.LOOP_ROLL) add(loopRoll(out, incoming, ratio, earliest, tailRoomMs), 1f, "rolled into the next song's drop")
+    }
+    if (force == Style.CUT) add(
+      cut(out, incoming, earliest),
+      when {
+        incoming.startsHot -> 2.2f
+        keys == false -> 2.0f
+        else -> 1.7f
+      },
+      when {
+        incoming.startsHot -> "the next song starts hot"
+        keys == false -> "keys apart"
+        else -> "on the one"
+      },
+    )
+    if (!closeTempo) {
+      val voiceToTheEnd = out.lastVocalMs?.let { it >= (out.lastPowerEndMs ?: out.durationMs) - 12_000 } == true
+      add(echoOut(out, incoming, 1f, earliest, tailRoomMs), if (voiceToTheEnd) 1.9f else 1.5f, if (voiceToTheEnd) "tempos apart, a voice to the end" else "tempos apart")
+      add(smooth(out, incoming, earliest, fadeMs, true, tailRoomMs), 1.8f, "tempos apart")
+    } else if (force == Style.ECHO_OUT) {
+      add(echoOut(out, incoming, ratio, earliest, tailRoomMs), 1f, "asked for")
+    }
+    val pool = if (force != null) candidates.filter { it.first.style == force } else candidates
+    return pool.maxByOrNull { it.second }?.first
+  }
+
+  /** Whether a placed blend lays no voice over the other's (the outgoing one ends by the swap). */
+  private fun blendIsClean(out: Track, incoming: Track, plan: Plan): Boolean {
+    val swapMs = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
+    val outOk = out.lastVocalMs?.let { it <= swapMs + out.periodMs } ?: true
+    val inSwap = plan.incomingStartMs + plan.overlapMs * plan.bassSwapAt * plan.incomingSpeed
+    val inOk = incoming.firstVocalMs?.let { it >= inSwap - incoming.periodMs } ?: true
+    return outOk && inOk
+  }
+
+  /**
+   * Where the outgoing song's last full-power phrase ends, on its bar grid: a CUT, roll or echo
+   * goes there. Never past what the player still has, never before 60 % of the song.
+   */
+  private fun exitPoint(out: Track, earliest: Long, room: Double): Double? {
+    val bar = out.periodMs * 4
+    val end = out.audibleEndMs - room
+    val e = out.lastPowerEndMs?.toDouble() ?: out.trustedMixOutMs?.toDouble() ?: return null
+    var at = snapNearest(e, out.tailBars, bar)
+    if (at > end) at = snapDown(end, out.tailBars, bar * 2)
+    if (at < earliest || at < out.durationMs * 0.6) return null
+    return at
+  }
+
+  /** Where the next song comes in on a cut, roll or echo: its drop, else its first bar. */
+  private fun entryPoint(incoming: Track): Double {
+    val bar = incoming.periodMs * 4
+    val first = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, bar)
+    return incoming.dropMs?.toDouble()?.let { snapNearest(it, incoming.headBars, bar) }?.coerceAtLeast(first) ?: first
+  }
+
+  /** Room the engine needs after the transition: little when the next song is not stretched. */
+  private fun roomAfter(speed: Float, tailRoomMs: Long): Double =
+    (if (speed == 1f) minOf(tailRoomMs, HANDOVER_ROOM_MS) else tailRoomMs).toDouble() + END_MARGIN_MS
+
+  private fun cut(out: Track, incoming: Track, earliest: Long): Plan? {
+    val e = exitPoint(out, earliest, roomAfter(1f, HANDOVER_ROOM_MS)) ?: return null
+    val beat = out.periodMs
+    return Plan(
+      style = Style.CUT,
+      triggerMs = e.roundToLong(),
+      incomingStartMs = entryPoint(incoming).roundToLong(),
+      overlapMs = beat.roundToLong(),
+      beatFraction = 1f,
+      bassSwapAt = 0f,
+      filters = true,
+      reason = "cut on the one",
+    )
+  }
+
+  /**
+   * The outgoing song's last beat rolled (1, 1/2, 1/4, 1/8 beat loops: one bar) at the end of its
+   * last full-power phrase, the next song coming up thin a bar before and landing its drop on the
+   * one after the roll.
+   */
+  private fun loopRoll(out: Track, incoming: Track, speed: Float, earliest: Long, tailRoomMs: Long): Plan? {
+    val drop = incoming.dropMs ?: return null
+    val beat = out.periodMs
+    val e = exitPoint(out, earliest + (4 * beat).toLong(), roomAfter(speed, tailRoomMs)) ?: return null
+    val inBeat = incoming.periodMs
+    val dropAt = snapNearest(drop.toDouble(), incoming.headBars, inBeat * 4)
+    // A bar of lead-in, a bar of roll: the next song's last 8 beats before its drop.
+    val start = dropAt - 8 * inBeat
+    if (start < (incoming.trustedFirstSoundMs ?: 0L) - inBeat) return null
+    val roll =
+      Loop(
+        e,
+        listOf(Loop.Piece(beat, 2), Loop.Piece(beat / 2, 2), Loop.Piece(beat / 4, 2), Loop.Piece(beat / 8, 4)),
+      )
+    return Plan(
+      style = Style.LOOP_ROLL,
+      triggerMs = (e - 4 * beat).roundToLong(),
+      incomingStartMs = start.roundToLong().coerceAtLeast(0L),
+      overlapMs = (8 * beat).roundToLong(),
+      incomingSpeed = speed,
+      restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * beat).roundToLong(),
+      bassSwapAt = 1f,
+      beatFraction = 1f / 8,
+      filters = true,
+      reason = "loop roll",
+      outLoop = roll,
+    )
+  }
+
+  /**
+   * A long blend whose outgoing side is the song's clean outro (after its last voice) looped:
+   * its last 4 voice-free bars (or 2) played again until the blend fits.
+   */
+  private fun loopedBlend(out: Track, incoming: Track, speed: Float, earliest: Long, tailRoomMs: Long): Plan? {
+    val lastVoice = out.lastVocalMs?.toDouble() ?: return null
+    val beat = out.periodMs
+    val bar = 4 * beat
+    val room = roomAfter(speed, tailRoomMs)
+    // Only music is looped, never a fade to silence: the loop ends by the last section with power.
+    val loudEnd = out.sections?.lastOrNull { it.energy >= MIN_LOOP_ENERGY }?.endMs?.toDouble() ?: Double.MAX_VALUE
+    val end = snapDown(minOf(out.audibleEndMs - room, loudEnd + 1), out.tailBars, bar)
+    val cleanFrom = snapUp(lastVoice, out.tailBars, bar)
+    val cleanBeats = ((end - cleanFrom) / beat).roundToLong().toInt()
+    if (cleanBeats < 8 || end < out.durationMs * 0.6 || cleanFrom < earliest) return null
+    val loopBeats = if (cleanBeats >= 16) 16 else 8
+    val beats = 32
+    // The blend from the clean part; its swap halfway: the loop makes up what the end lacks.
+    val trigger = cleanFrom
+    val missing = trigger + beats * beat - end
+    if (missing <= 0) return null
+    val repeats = ceil(missing / (loopBeats * beat)).toInt()
+    if (repeats > 4) return null
+    val overlap = (end - trigger) + repeats * loopBeats * beat
+    val usedBeats = (overlap / beat).roundToLong().toInt()
+    val inPeriod = incoming.periodMs
+    val inBar = 4 * inPeriod
+    val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, inBar)
+    val target = (incoming.dropMs ?: incoming.trustedMixInMs)?.toDouble()
+    var incomingStart = target?.let { (it - usedBeats * inPeriod).coerceAtLeast(inFirstBar) } ?: inFirstBar
+    incoming.firstVocalMs?.toDouble()?.let { firstLine ->
+      if (firstLine < incomingStart + usedBeats / 2 * inPeriod) {
+        incomingStart = snapDown(firstLine - usedBeats * inPeriod, incoming.headBars, inBar).coerceAtLeast(inFirstBar)
+      }
+    }
+    val phrase = if (usedBeats >= 32) 16 else 8
+    val swapBeat = (Math.round(usedBeats / 2.0 / phrase) * phrase).toInt().coerceIn(4, maxOf(4, usedBeats - 4))
+    return Plan(
+      style = Style.BEAT_MATCH,
+      triggerMs = trigger.roundToLong(),
+      incomingStartMs = incomingStart.roundToLong().coerceAtLeast(0L),
+      overlapMs = overlap.roundToLong(),
+      incomingSpeed = speed,
+      restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * beat).roundToLong(),
+      bassSwapAt = swapBeat.toFloat() / usedBeats,
+      beatFraction = 1f / usedBeats,
+      filters = true,
+      reason = "beat match $usedBeats beats, outro looped ${loopBeats} beats x$repeats",
+      outLoop = Loop(end, listOf(Loop.Piece(loopBeats * beat, repeats))),
+    )
   }
 
   /** Tempo ratio folded by octaves (a 70 BPM song against a 140 BPM one is a 1:1 match). */
@@ -295,7 +549,7 @@ object AutomixPlanner {
     val overlapMs = beats * outPeriod
     // The incoming body arrives as the blend ends: start its intro that many beats earlier.
     var incomingStart =
-      incoming.trustedMixInMs?.let { (it - beats * inPeriod).coerceAtLeast(inFirstBar) }
+      (incoming.dropMs ?: incoming.trustedMixInMs)?.let { (it - beats * inPeriod).coerceAtLeast(inFirstBar) }
         ?.coerceAtMost(MAX_MIX_IN_MS.toDouble()) ?: inFirstBar
     // Its first voice only once it has taken over (after the swap), at best after the blend.
     incoming.firstVocalMs?.toDouble()?.let { firstLine ->
@@ -322,34 +576,72 @@ object AutomixPlanner {
     )
   }
 
-  private fun echoOut(out: Track, incoming: Track, earliest: Long, tailRoomMs: Long, why: String): Plan? {
+  /**
+   * A long echo out (8 bars): the next song comes up thin under the outgoing song's last phrase
+   * while that one thins out (high-pass rising, bass gone); its last beat goes into a beat-synced
+   * echo, and on the next one the next song opens up, bass and all, the repeats ringing over it.
+   * Beat-matched when the tempos are close.
+   */
+  private fun echoOut(out: Track, incoming: Track, speed: Float, earliest: Long, tailRoomMs: Long): Plan? {
     val period = out.periodMs
-    val bar = period * 4
-    val hardEnd = (out.durationMs - END_MARGIN_MS - tailRoomMs).toDouble()
-    val audibleEnd = out.audibleEndMs
-    val beats = ECHO_BEATS
-    // The outro's first bar if there is one, else the last bar a whole echo still fits before.
-    var trigger =
-      out.trustedMixOutMs
-        ?.toDouble()
-        ?.let { snapNearest(it, out.tailBars, bar) }
-        ?.takeIf { it + beats * period <= hardEnd }
-        ?: snapDown(minOf(audibleEnd, hardEnd) - beats * period, out.tailBars, bar)
-    val floor = maxOf(earliest.toDouble(), out.earliestMixOutMs)
-    if (trigger < floor) trigger = snapUp(floor, out.tailBars, bar)
-    if (trigger + beats * period > hardEnd) return null
-    val inBar = incoming.periodMs * 4
-    val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, inBar)
+    val e = exitPoint(out, earliest + (ECHO_LEAD_BEATS * period).toLong(), roomAfter(speed, tailRoomMs) + (ECHO_BEATS - ECHO_LEAD_BEATS) * period) ?: return null
+    // The next song's phrase (its drop when it has one) lands on the one after the echoed beat.
+    val inBeat = if (speed == 1f) period else incoming.periodMs
+    // A song that starts hot has no bars before its drop: at tempos apart (nothing to line up)
+    // it just starts at its beginning.
+    val start = entryPoint(incoming) - ECHO_LEAD_BEATS * inBeat
+    if (start < 0 && speed != 1f) return null
     return Plan(
       style = Style.ECHO_OUT,
+      triggerMs = (e - ECHO_LEAD_BEATS * period).roundToLong(),
+      incomingStartMs = start.roundToLong().coerceAtLeast(0L),
+      overlapMs = (ECHO_BEATS * period).roundToLong(),
+      incomingSpeed = speed,
+      restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * period).roundToLong(),
+      bassSwapAt = ECHO_LEAD_BEATS.toFloat() / ECHO_BEATS,
+      beatFraction = 1f / ECHO_BEATS,
+      filters = true,
+      reason = "echo out",
+    )
+  }
+
+  /**
+   * A DJ's breakdown mix: the next song comes in over the outgoing song's last breakdown (its bass
+   * gone already), long, and its drop lands as the breakdown ends; the outgoing song's last drop is
+   * left out.
+   */
+  private fun breakdownBlend(out: Track, incoming: Track, speed: Float, earliest: Long, tailRoomMs: Long): Plan? {
+    val bd = out.sections?.lastOrNull { it.kind == SongStructure.Kind.BREAKDOWN } ?: return null
+    if (bd.startMs < out.durationMs * LATE_BREAKDOWN_SHARE || bd.startMs < earliest) return null
+    val beat = out.periodMs
+    val bar = 4 * beat
+    val from = snapNearest(bd.startMs.toDouble(), out.tailBars, bar)
+    val to = snapNearest(bd.endMs.toDouble(), out.tailBars, bar)
+    var beats = ((to - from) / beat).roundToLong().toInt() / 16 * 16
+    while (beats > 16 && beats * beat > MAX_LONG_BLEND_MS) beats -= 16
+    if (beats < 16 || from + beats * beat > out.durationMs - roomAfter(speed, tailRoomMs)) return null
+    val inPeriod = incoming.periodMs
+    val inBar = 4 * inPeriod
+    val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, inBar)
+    val drop = (incoming.dropMs ?: incoming.trustedMixInMs)?.toDouble() ?: return null
+    val dropAt = snapNearest(drop, incoming.headBars, inBar)
+    // As long as the next song's intro lasts: the blend is its build to the drop.
+    while (beats > 16 && dropAt - beats * inPeriod < inFirstBar - inPeriod) beats -= 16
+    val start = dropAt - beats * inPeriod
+    if (start < inFirstBar - inPeriod) return null
+    val trigger = to - beats * beat
+    return Plan(
+      style = Style.BEAT_MATCH,
       triggerMs = trigger.roundToLong(),
-      incomingStartMs = inFirstBar.roundToLong().coerceAtLeast(0L),
-      overlapMs = (beats * period).roundToLong(),
-      incomingSpeed = 1f,
-      bassSwapAt = 0f,
+      incomingStartMs = start.roundToLong().coerceAtLeast(0L),
+      overlapMs = (beats * beat).roundToLong(),
+      incomingSpeed = speed,
+      restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * beat).roundToLong(),
+      // The swap late: the outgoing breakdown carries the blend, the next song takes over at its drop.
+      bassSwapAt = (beats - 4).toFloat() / beats,
       beatFraction = 1f / beats,
       filters = true,
-      reason = "echo out: $why",
+      reason = "beat match $beats beats in the breakdown",
     )
   }
 
@@ -364,7 +656,7 @@ object AutomixPlanner {
     val bothBeat = incoming != null && out.hasBeat && incoming.hasBeat
     // Two songs with drums blend longer: the filters keep them from clashing while they overlap.
     val fade =
-      (if (bothBeat) maxOf(fadeMs, FILTERED_BLEND_MS) else fadeMs).coerceIn(2_000L, 12_000L).toDouble()
+      (if (bothBeat) maxOf(fadeMs, FILTERED_BLEND_MS) else fadeMs).coerceIn(2_000L, FILTERED_BLEND_MS).toDouble()
     val hardEnd = (out.durationMs - END_MARGIN_MS - tailRoomMs).toDouble()
     val audibleEnd = out.audibleEndMs
     var trigger =
@@ -420,10 +712,26 @@ object AutomixPlanner {
     val inHighPass: Float = 0f,
     /** Echo send on the outgoing song (its repeats ring on after it): 0..1. */
     val outEcho: Float = 0f,
+    /** Mid and high band cuts of each song's EQ, 0..1 (the bass cut is the low band's). */
+    val outMidCut: Float = 0f,
+    val outHighCut: Float = 0f,
+    val inMidCut: Float = 0f,
+    val inHighCut: Float = 0f,
   )
 
-  /** Length of an echo out, in outgoing beats (the repeats ring over the first two bars). */
-  private const val ECHO_BEATS = 8
+  /** A drop later than this into a song is not its first drop. */
+  private const val MAX_DROP_MS = 75_000L
+  /** A breakdown this far into the song may be where a DJ leaves it. */
+  private const val LATE_BREAKDOWN_SHARE = 0.65
+  /** Sections quieter than this (of 100) are not looped. */
+  private const val MIN_LOOP_ENERGY = 30
+  /** Room the player needs after a transition that does not stretch the next song. */
+  private const val HANDOVER_ROOM_MS = 1_500L
+
+  /** Length of an echo out, in outgoing beats: 7 bars of lead-in, a bar of repeats. */
+  private const val ECHO_BEATS = 32
+  /** Beats from its start to the next song's one (the echoed beat is the one before). */
+  private const val ECHO_LEAD_BEATS = 28
 
   /** Incoming high-pass before the bass swap: about 200 Hz, its kick and bass held back. */
   private const val IN_HIGH_PASS = 0.6f
@@ -431,15 +739,44 @@ object AutomixPlanner {
   fun mixAt(plan: Plan, progress: Float): Mix {
     val p = progress.coerceIn(0f, 1f)
     if (plan.style == Style.ECHO_OUT) {
-      // The outgoing song's last beat into the echo, its dry sound gone within that beat, the
-      // incoming song up on the one; the repeats darken as they fade.
+      // Bars 1-3: the next song rises thin under the outgoing phrase, which thins out. The last
+      // beat before the one: the outgoing song into the echo, its dry sound gone with it. On the
+      // one: the next song whole, the repeats ringing over it, darker each time.
       val beat = plan.beatFraction
-      val cut = smoothstep(ramp(p, 0f, beat * 0.75f))
+      val one = plan.bassSwapAt
+      val echoFrom = one - beat
       return Mix(
-        outGain = 1f - cut,
-        inGain = smoothstep(ramp(p, 0f, beat * 0.5f)),
-        outEcho = if (p < beat) 1f else 0f,
-        outLowPass = 0.3f + 0.6f * smoothstep(ramp(p, 0f, 1f)),
+        outGain = 1f - smoothstep(ramp(p, echoFrom + 0.8f * beat, one + 0.1f * beat)),
+        inGain = 0.6f * smoothstep(ramp(p, 0f, echoFrom)) + 0.4f * smoothstep(ramp(p, echoFrom, one + 0.05f * beat)),
+        outEcho = if (p in echoFrom..one) 0.8f else 0f,
+        outBassCut = smoothstep(ramp(p, 0.3f, echoFrom)),
+        inBassCut = 1f - smoothstep(ramp(p, one - 0.02f * beat, one + 0.05f * beat)),
+        outHighPass = 0.45f * smoothstep(ramp(p, 0.2f, one)),
+        outLowPass = 0.5f * smoothstep(ramp(p, one, 1f)),
+        inHighPass = 0.6f * (1f - smoothstep(ramp(p, echoFrom, one + 0.05f * beat))),
+        inHighCut = 0.4f * (1f - smoothstep(ramp(p, 0f, one))),
+      )
+    }
+    if (plan.style == Style.CUT) {
+      // On the one: the outgoing song stops (a few ms, no click), the next one starts.
+      return Mix(
+        outGain = 1f - smoothstep(ramp(p, 0f, 0.06f)),
+        inGain = smoothstep(ramp(p, 0f, 0.02f)),
+      )
+    }
+    if (plan.style == Style.LOOP_ROLL) {
+      // Bar 1: the next song's build comes up thin under the outgoing phrase's last bar.
+      // Bar 2 (the roll): the outgoing song thins out (bass gone, high-pass rising), the next one
+      // rises, and lands whole, bass and all, on the one after the roll.
+      val roll = ramp(p, 0.5f, 1f)
+      return Mix(
+        outGain = 1f - 0.45f * smoothstep(roll),
+        inGain = 0.55f * smoothstep(ramp(p, 0f, 0.5f)) + 0.45f * smoothstep(ramp(p, 0.5f, 1f)),
+        outBassCut = smoothstep(ramp(p, 0.5f, 0.7f)),
+        inBassCut = if (p < 0.995f) 1f else 0f,
+        outHighPass = 0.85f * smoothstep(roll),
+        inHighPass = if (p < 0.995f) 0.7f * (1f - 0.6f * smoothstep(roll)) else 0f,
+        inHighCut = 0.4f * (1f - smoothstep(ramp(p, 0.2f, 0.99f))),
       )
     }
     if (plan.style == Style.SMOOTH) {
@@ -478,6 +815,9 @@ object AutomixPlanner {
       inBassCut = 1f - swap,
       outLowPass = outLowPass,
       inHighPass = IN_HIGH_PASS * (1f - open),
+      // The mids handed over around the swap, like a DJ's mid knobs: one lead, one voice at a time.
+      outMidCut = 0.7f * smoothstep(ramp(p, swapAt, swapAt + 2 * bar)),
+      inMidCut = 0.5f * (1f - smoothstep(ramp(p, swapAt - bar, swapAt + bar))),
     )
   }
 

@@ -1,0 +1,144 @@
+package echo.music.iad1tya.playback.crossfade
+
+import echo.music.iad1tya.playback.audio.SongStructure
+import echo.music.iad1tya.playback.audio.SongStructure.Kind
+import echo.music.iad1tya.playback.audio.SongStructure.Section
+import echo.music.iad1tya.playback.crossfade.AutomixPlanner.Style
+import echo.music.iad1tya.playback.crossfade.AutomixPlanner.Track
+import kotlin.math.sin
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The transition chosen per pair from both songs' sections and voices. */
+class TransitionChoiceTest {
+
+  /** 120 BPM: a beat 500 ms, a bar 2 s, a phrase (8 bars) 16 s; bars at 250 + k * 2000. */
+  private fun track(
+    bpm: Float = 120f,
+    durationMs: Long = 200_250,
+    sections: List<Section>? = null,
+    firstVocal: Long? = null,
+    lastVocal: Long? = null,
+    mixOut: Long? = null,
+  ) =
+    Track(
+      bpm = bpm,
+      confidence = 0.9f,
+      firstBeatOffsetMs = 250,
+      durationMs = durationMs,
+      downbeatOffsetMs = 250,
+      headAnchorMs = 250,
+      tailAnchorMs = 250,
+      mixOutMs = mixOut,
+      firstSoundMs = 0,
+      lastSoundMs = durationMs - 200,
+      firstVocalMs = firstVocal,
+      lastVocalMs = lastVocal,
+      sections = sections,
+    )
+
+  /** A radio edit: intro 16 s, drop, body, breakdown, drop, body to a 2 s end. */
+  private val radioEdit =
+    listOf(
+      Section(0, 16_250, Kind.INTRO, 40),
+      Section(16_250, 32_250, Kind.DROP, 95),
+      Section(32_250, 96_250, Kind.BODY, 90),
+      Section(96_250, 128_250, Kind.BREAKDOWN, 45),
+      Section(128_250, 144_250, Kind.DROP, 95),
+      Section(144_250, 192_250, Kind.BODY, 92),
+      Section(192_250, 200_250, Kind.OUTRO, 10),
+    )
+
+  @Test
+  fun aVoiceToTheEndOfARadioEditGetsALongEchoOut() {
+    val out = track(sections = radioEdit, lastVocal = 190_000)
+    val next = track(sections = radioEdit, firstVocal = 20_000)
+    val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    assertEquals(plan.reason, Style.ECHO_OUT, plan.style)
+    // Eight bars, the next song's drop on the one after the echoed beat: the outgoing phrase's end.
+    assertEquals(16_000L, plan.overlapMs)
+    assertEquals(192_250L - 14_000, plan.triggerMs)
+    assertEquals(16_250L - 14_000, plan.incomingStartMs)
+  }
+
+  @Test
+  fun aLateBreakdownCarriesTheBlendIntoTheNextDrop() {
+    val sections =
+      listOf(
+        Section(0, 16_250, Kind.INTRO, 40),
+        Section(16_250, 32_250, Kind.DROP, 95),
+        Section(32_250, 144_250, Kind.BODY, 90),
+        Section(144_250, 176_250, Kind.BREAKDOWN, 45),
+        Section(176_250, 192_250, Kind.DROP, 95),
+        Section(192_250, 200_250, Kind.OUTRO, 10),
+      )
+    val out = track(sections = sections, lastVocal = 190_000)
+    val next = track(sections = radioEdit, firstVocal = 20_000)
+    val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    assertTrue(plan.reason, plan.reason.contains("breakdown"))
+    // 16 s of the next song's intro: a 32-beat blend ending where the breakdown does.
+    assertEquals(176_250L - 16_000, plan.triggerMs)
+    assertEquals(16_000L, plan.overlapMs)
+    assertEquals(250L, plan.incomingStartMs)
+  }
+
+  @Test
+  fun aCleanOutroStillGetsTheLongBlend() {
+    val sections = radioEdit.dropLast(2) + Section(144_250, 168_250, Kind.BODY, 92) + Section(168_250, 200_250, Kind.OUTRO, 50)
+    val out = track(sections = sections, lastVocal = 160_000, mixOut = 168_250)
+    val next = track(sections = radioEdit, firstVocal = 40_000)
+    val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    assertEquals(plan.reason, Style.BEAT_MATCH, plan.style)
+    assertEquals(null, plan.outLoop)
+  }
+
+  @Test
+  fun farTemposAndAVoiceToTheEndEchoOut() {
+    val hot = listOf(Section(0, 64_250, Kind.DROP, 95), Section(64_250, 200_250, Kind.BODY, 90))
+    val out = track(sections = radioEdit, lastVocal = 190_000)
+    val next = track(bpm = 92f, sections = hot, firstVocal = 500)
+    val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    // Tempos apart and a voice to the end: the long echo out, never a cut.
+    assertEquals(plan.reason, Style.ECHO_OUT, plan.style)
+    assertEquals(192_250L - 14_000, plan.triggerMs)
+  }
+
+  @Test
+  fun everyStyleCanBeAskedFor() {
+    val out = track(sections = radioEdit, lastVocal = 176_000)
+    val next = track(bpm = 122f, sections = radioEdit, firstVocal = 20_000)
+    for (style in listOf(Style.BEAT_MATCH, Style.LOOP_ROLL, Style.CUT, Style.ECHO_OUT)) {
+      val plan = AutomixPlanner.plan(out, next, 100_000, 8_000, tailRoomMs = 7_000, force = style)
+      assertNotNull("$style", plan)
+      assertEquals(style, plan!!.style)
+      assertTrue("$style ends before the song: ${plan.triggerMs + plan.overlapMs}", plan.triggerMs + plan.overlapMs - (plan.outLoop?.extraMs ?: 0.0) <= 200_250)
+    }
+  }
+
+  @Test
+  fun theSectionsOfASyntheticSong() {
+    // 120 BPM, 100 ms blocks: intro (no bass) 16 bars, body 32, breakdown 16, body 16, outro 8.
+    val barBlocks = 20
+    val plan = listOf(16 to 0, 32 to 2, 16 to 1, 16 to 2, 8 to 0)
+    val low = ArrayList<Float>()
+    val all = ArrayList<Float>()
+    val high = ArrayList<Float>()
+    for ((bars, kind) in plan) for (i in 0 until bars * barBlocks) {
+      val wobble = (0.05 * sin(i * 0.7)).toFloat()
+      when (kind) {
+        0 -> { low += 0.02f + wobble * 0.1f; all += 0.2f + wobble; high += 0.2f }
+        1 -> { low += 0.05f; all += 0.35f + wobble; high += 0.25f }
+        else -> { low += 0.6f + wobble; all += 0.8f + wobble; high += 0.4f }
+      }
+    }
+    val s = SongStructure.analyze(low.toFloatArray(), all.toFloatArray(), high.toFloatArray(), 120f, 0.0, 176_000)!!
+    assertEquals(s.toString(), listOf(Kind.INTRO, Kind.DROP, Kind.BODY, Kind.BREAKDOWN, Kind.DROP, Kind.BODY, Kind.OUTRO), s.map { it.kind })
+    assertEquals(32_000L, s[1].startMs)
+    assertEquals(96_000L, s[3].startMs)
+    assertEquals(128_000L, s[4].startMs)
+    assertEquals(160_000L, s.last().startMs)
+    assertEquals(SongStructure.decode(SongStructure.encode(s)), s)
+  }
+}
