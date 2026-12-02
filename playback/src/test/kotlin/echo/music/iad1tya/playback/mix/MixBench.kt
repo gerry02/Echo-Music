@@ -3,6 +3,7 @@ package echo.music.iad1tya.playback.mix
 import echo.music.iad1tya.playback.audio.BeatAnalyzer
 import echo.music.iad1tya.playback.audio.MonoPcm
 import echo.music.iad1tya.playback.audio.SongStructure
+import echo.music.iad1tya.playback.audio.StemSeparator
 import echo.music.iad1tya.playback.crossfade.AutomixPlanner
 import java.io.File
 import java.io.RandomAccessFile
@@ -63,7 +64,8 @@ class MixBench {
         positionMs = 0,
         fadeMs = 8_000,
         tailRoomMs = 7_000L,
-        force = System.getProperty("mix.style")?.let { AutomixPlanner.Style.valueOf(it) },
+        force = System.getProperty("mix.style")?.takeIf { it != "NOSTEMS" }?.let { AutomixPlanner.Style.valueOf(it) },
+        stems = separator != null && System.getProperty("mix.style") != "NOSTEMS",
       ) ?: error("no plan")
     log(
       "plan: ${plan.reason}: mix at %.2f s for %.1f s, B from %.2f s at x%.4f, bass swap at %.2f"
@@ -77,7 +79,23 @@ class MixBench {
     // As the app does: the whole transition in the mixer (the stretch eased back over 16 beats),
     // then the player moves to B at its own tempo.
     val beatMs = plan.overlapMs * plan.beatFraction
-    engine.arm("a", "b", plan, arraySource(b, bStart), null, 0, plan.overlapMs, easeMs = maxOf((beatMs * 8).toLong(), AutomixPlanner.TAIL_FILL_MS))
+    // Stem by stem, as the phone will: both songs' transition windows split with Spleeter.
+    val stems =
+      if (separator != null && System.getProperty("mix.style") != "NOSTEMS") {
+        val t0 = System.nanoTime()
+        val outEnd = plan.triggerMs + plan.overlapMs + AutomixPlanner.TAIL_FILL_MS + 1_000
+        val w1 = stemWindow(aPath, plan.triggerMs - 500, outEnd)
+        val inLen = (plan.overlapMs * plan.incomingSpeed).toLong() + AutomixPlanner.TAIL_FILL_MS + 14_000
+        val w2 = stemWindow(bPath, plan.incomingStartMs, plan.incomingStartMs + inLen)
+        log("stems: both windows split in %d ms".format((System.nanoTime() - t0) / 1_000_000))
+        w1 to w2
+      } else null
+    engine.arm(
+      "a", "b", plan, arraySource(b, bStart), null, 0, plan.overlapMs,
+      easeMs = maxOf((beatMs * 8).toLong(), AutomixPlanner.TAIL_FILL_MS),
+      stems = stems,
+      outLastLineMs = ra.lastVocalMs,
+    )
 
     // From 20 s before the mix: the outgoing song, block by block like a player.
     val from = ((plan.triggerMs - LEAD_MS) * rate / 1000).coerceAtLeast(0L).toInt()
@@ -184,6 +202,70 @@ class MixBench {
     System.getProperty("mix.out")?.let { File(it).writeText(out.toString()) }
   }
 
+  /** -Pmix.stems=<song>: 30 s from its middle split into stems, the invariant and the time, and WAVs. */
+  @Test
+  fun stems() {
+    val path = System.getProperty("mix.stems")
+    assumeTrue("set -Pmix.stems", path != null)
+    val sep = separator ?: error("no Spleeter models in $SPLEETER_DIR")
+    val x = decode(path!!, StemSeparator.RATE)
+    val frames = x.size / 2
+    val from = frames / 2 - 15 * StemSeparator.RATE
+    val n = 30 * StemSeparator.RATE
+    val l = FloatArray(n) { x[(from + it) * 2] }
+    val r = FloatArray(n) { x[(from + it) * 2 + 1] }
+    val t0 = System.nanoTime()
+    val stems = sep.separate(l, r)!!
+    val ms = (System.nanoTime() - t0) / 1_000_000
+    var err = 0.0
+    var pow = 0.0
+    for (i in 0 until n) {
+      val sl = stems.values.sumOf { it[0][i].toDouble() }
+      err += (sl - l[i]) * (sl - l[i])
+      pow += l[i].toDouble() * l[i]
+    }
+    println("30 s split in $ms ms; sum(stems) - mix = %.1f dB".format(10 * kotlin.math.log10(err / pow)))
+    val outDir = File(System.getProperty("mix.out") ?: File(path).parent)
+    outDir.mkdirs()
+    for ((stem, ch) in stems) {
+      writeWav(File(outDir, "${File(path).nameWithoutExtension} - ${stem.name.lowercase()}.wav"), FloatArray(n * 2) { ch[it % 2][it / 2] }, StemSeparator.RATE)
+    }
+  }
+
+  /**
+   * [path] from [fromMs] to [toMs] split into stems at 44.1 kHz, then brought to the mixer's rate,
+   * its first frame exactly at a 48 kHz frame (a start on a 1/300 s boundary).
+   */
+  private fun stemWindow(path: String, fromMs: Long, toMs: Long): StemWindow {
+    val x = decode(path, StemSeparator.RATE)
+    val k = (fromMs.coerceAtLeast(0) * 3 / 10)
+    val s44 = (k * 147).toInt()
+    val e44 = minOf(x.size / 2, (toMs * StemSeparator.RATE / 1000).toInt())
+    val n = e44 - s44
+    val l = FloatArray(n) { x[(s44 + it) * 2] }
+    val r = FloatArray(n) { x[(s44 + it) * 2 + 1] }
+    val st = separator!!.separate(l, r)!!
+    fun to48(ch: Array<FloatArray>): Array<FloatArray> {
+      val inter = FloatArray(n * 2) { ch[it % 2][it / 2] }
+      val y = Resampler(StemSeparator.RATE, rate, 2).process(inter, 0, n)
+      val m = y.size / 2
+      return Array(2) { c -> FloatArray(m) { y[it * 2 + c] } }
+    }
+    return StemWindow(
+      k * 160,
+      to48(st.getValue(StemSeparator.Stem.VOCALS)),
+      to48(st.getValue(StemSeparator.Stem.DRUMS)),
+      to48(st.getValue(StemSeparator.Stem.BASS)),
+      to48(st.getValue(StemSeparator.Stem.OTHER)),
+    )
+  }
+
+  private val separator: StemSeparator? by lazy {
+    val dir = File(SPLEETER_DIR)
+    if (!File(dir, "vocals.fp16.onnx").exists()) return@lazy null
+    StemSeparator(StemSeparator.Stem.entries.associateWith { File(dir, "${it.name.lowercase()}.fp16.onnx").readBytes() })
+  }
+
   private fun mmss(ms: Long) = "%d:%04.1f".format(ms / 60_000, ms % 60_000 / 1000.0)
 
   private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): List<SongStructure.Section>? {
@@ -247,9 +329,9 @@ class MixBench {
   }
 
   /** Decodes any audio file to 48 kHz stereo float with ffmpeg. */
-  private fun decode(path: String): FloatArray {
+  private fun decode(path: String, at: Int = rate): FloatArray {
     val proc =
-      ProcessBuilder("ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-ac", "2", "-ar", "$rate", "-")
+      ProcessBuilder("ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-ac", "2", "-ar", "$at", "-")
         .redirectError(ProcessBuilder.Redirect.INHERIT)
         .start()
     val bytes = proc.inputStream.readBytes()
@@ -291,7 +373,7 @@ class MixBench {
     }
   }
 
-  private fun writeWav(file: File, x: FloatArray) {
+  private fun writeWav(file: File, x: FloatArray, rate: Int = this.rate) {
     val data = ByteBuffer.allocate(x.size * 2).order(ByteOrder.LITTLE_ENDIAN)
     for (v in x) data.putShort((v.coerceIn(-1f, 1f) * 32767).toInt().toShort())
     RandomAccessFile(file, "rw").use { f ->
@@ -306,6 +388,8 @@ class MixBench {
   }
 
   companion object {
+    /** Where the Spleeter models were downloaded for the bench (outside the repo). */
+    const val SPLEETER_DIR = "C:/Users/Nicola Gerosa/Desktop/echomusic/build-env/spleeter"
     /** Beat This! from the app's assets, on the desktop ONNX Runtime. */
     private val beatThis by lazy {
       val dir = File("src/main/assets/beatthis")

@@ -108,6 +108,15 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   private var loopPlayed = 0L
   /** The next song's loop, when its intro is looped. */
   private var incLoop: LoopingSource? = null
+  /** The stem mix of the outgoing song, when the transition has stems. */
+  private var stemOut: StemOutgoing? = null
+  private var stemBars = 8f
+  /** The next song's frame by which its vocals are in: the handover waits for it. */
+  private var revealUntil = Long.MIN_VALUE
+
+  /** Whether this transition is mixed stem by stem. */
+  val usesStems: Boolean
+    get() = stemOut != null
 
   /**
    * While the outgoing song's loop plays the player must wait: its next samples are not taken
@@ -140,6 +149,10 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     handoverAfterMs: Long,
     easeMs: Long = 0L,
     earlyHandover: Boolean = false,
+    /** Both songs' transition windows split into stems: the blend is mixed stem by stem. */
+    stems: Pair<StemWindow, StemWindow>? = null,
+    /** The outgoing song's last line, in ms of it (its vocals fade after it). */
+    outLastLineMs: Long? = null,
   ) {
     this.earlyHandover = earlyHandover && outgoing != null
     easeFrames = if (plan.incomingSpeed == 1f) 0L else msToFrames(easeMs)
@@ -163,7 +176,25 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
           l.pieces.map { (it.lenMs * rate / 1000.0).roundToLong().toInt() to it.repeats },
         ).also { incLoop = it }
       } ?: incoming
-    inc.start(nextSong, incStart, speed)
+    val bars = 0.25f / plan.beatFraction
+    // The stem curves are those of the long blend; other styles mix as they are.
+    val stemCurves =
+      stems?.takeIf { plan.style == AutomixPlanner.Style.BEAT_MATCH && plan.outLoop == null }?.let {
+        StemCurves(
+          bars,
+          plan.bassSwapAt * bars,
+          outLastLineMs?.let { ms -> ((ms - plan.triggerMs).toFloat() / plan.overlapMs * bars).takeIf { b -> b > 0f } },
+          plan.tailFill,
+        )
+      }
+    stemBars = bars
+    stemOut = if (stems != null && stemCurves != null) StemOutgoing(stems.first, stemCurves, rate, channels) else null
+    val stemIn =
+      if (stems != null && stemCurves != null && plan.inLoop == null) {
+        StemMixSource(nextSong, stems.second, stemCurves, incStart, msToFrames(plan.overlapMs) * speed, rate, channels)
+      } else null
+    revealUntil = stemIn?.revealEnd ?: Long.MIN_VALUE
+    inc.start(stemIn ?: nextSong, incStart, speed)
     plan.outLoop?.let { l ->
       loopEndF = (l.endMs * rate / 1000.0).roundToLong()
       loopPieces = l.pieces.map { (it.lenMs * rate / 1000.0).roundToLong().toInt() to it.repeats }
@@ -213,6 +244,8 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     loopIn = 0
     loopPlayed = 0L
     incLoop = null
+    stemOut = null
+    revealUntil = Long.MIN_VALUE
   }
 
   val isActive: Boolean
@@ -430,13 +463,31 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
             fillGain = (p.tailFill * (1 - w * w * (3 - 2 * w))).toFloat()
           }
           easedFrames += n
-          if (u >= 1.0 && easedFrames >= fillFrames) {
+          // Never longer than the settling plus 2 s: the outgoing song (the player) must not run out.
+          val revealed = inc.exactPosition() >= revealUntil || easedFrames >= maxOf(easeFrames, fillFrames) + 2 * rate
+          if (u >= 1.0 && easedFrames >= fillFrames && revealed) {
             inc.goRaw()
             state = State.READY
             note += if (easeFrames > 0) "; eased to its own tempo" else "; the outgoing floor faded"
           }
         }
         applyMix(p, progressAt(t.toDouble()))
+        val so = stemOut
+        if (so != null) {
+          // Stem by stem: the gains and filters are in the stems' mix, the strips only level.
+          val bar = ((t - triggerFrame).toDouble() / blendFrames * stemBars).toFloat()
+          val fillLeft = if (fillFrames > 0) (1f - (easedFrames.toFloat() / fillFrames).coerceIn(0f, 1f)).let { it * it * (3 - 2 * it) } else 0f
+          val repl = src.copyOfRange(o, o + n * channels)
+          // Past its window the outgoing song is over: nothing of the player's audio comes back.
+          so.block(t, n, bar, fillLeft, repl, 0)
+          stemStrips()
+          if (stripA.gain > AUDIBLE && stripB.gain > AUDIBLE) bothAudibleFrames += n
+          stripA.processAdd(repl, 0, result, f * channels, n)
+          val b = inc.take(n, channels)
+          stripB.processAdd(b, 0, result, f * channels, n)
+          f += n
+          continue
+        }
         if (fillGain >= 0f) {
           stripA.gain = fillGain
           stripA.bassCut = 1f
@@ -585,6 +636,20 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     stripB.highCut = mix.inHighCut
     stripB.highPass = mix.inHighPass
     stripB.lowPass = 0f
+  }
+
+  /** With stems the strips only carry each song's level (and no EQ or filters). */
+  private fun stemStrips() {
+    stripA.gain = if (switched) outgoingLevel else 1f
+    stripB.gain = if (switched) 1f else nextLevel
+    for (s in arrayOf(stripA, stripB)) {
+      s.bassCut = 0f
+      s.midCut = 0f
+      s.highCut = 0f
+      s.highPass = 0f
+      s.lowPass = 0f
+      s.echo = 0f
+    }
   }
 
   /** [nextSong] (raw, [frames]) through its strip, with the outgoing tail over it. */

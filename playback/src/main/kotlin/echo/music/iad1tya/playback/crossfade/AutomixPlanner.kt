@@ -67,11 +67,15 @@ object AutomixPlanner {
     /** The song's sections (intro, drops, breakdowns, outro), when its whole length was analysed. */
     val sections: List<SongStructure.Section>? = null,
   ) {
-    /** The first drop (or first full-power phrase) near the start: where its intro ends. */
+    /**
+     * The first drop near the start: where its intro (or the breakdown after a short hot opening)
+     * ends. A song that opens at full power for a few bars and then breaks down has its real drop
+     * after that breakdown: landing the opening on the cue would let the energy fall right after.
+     */
     val dropMs: Long?
       get() =
         sections
-          ?.firstOrNull { it.kind == SongStructure.Kind.DROP }
+          ?.firstOrNull { it.kind == SongStructure.Kind.DROP && it.startMs >= 4 * 4 * periodMs }
           ?.startMs
           ?.takeIf { it <= minOf(MAX_DROP_MS, (durationMs * 0.4).toLong()) }
 
@@ -218,8 +222,14 @@ object AutomixPlanner {
     tailRoomMs: Long = 0L,
     /** Only this style if it can be planned (the PC bench, to hear each one). */
     force: Style? = null,
+    /**
+     * Whether the blend is mixed stem by stem: the next song's vocals are then held back until its
+     * first line after the blend, so they need not decide where it starts.
+     */
+    stems: Boolean = false,
   ): Plan? {
     val earliest = positionMs + 1_000
+    withStems = stems
     // Both songs' shapes known: the transition is chosen for the pair among all the styles.
     if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat && (out.sections != null || force != null)) {
       choose(out, incoming, earliest, fadeMs, tailRoomMs, force)?.let { return it }
@@ -261,9 +271,11 @@ object AutomixPlanner {
       val blend = beatMatch(out, incoming, ratio, earliest, tailRoomMs)
       val clean = blend?.let { blendIsClean(out, incoming, it) } ?: false
       add(blend, if (clean) 3f + (if (keys == true) 0.5f else 0f) else 1.2f, if (clean) "no voices over each other" else "voices would meet")
+      // A late breakdown is where a DJ brings the next song in (the user's favourite): the longest
+      // blend, the next drop landing as it ends.
+      add(breakdownBlend(out, incoming, ratio, earliest, tailRoomMs), 3.2f, "over the last breakdown, the next drop at its end")
       if (!clean) {
         add(loopedBlend(out, incoming, ratio, earliest, tailRoomMs), 2.9f, "the clean outro looped to make room")
-        add(breakdownBlend(out, incoming, ratio, earliest, tailRoomMs), 2.6f, "over the last breakdown, the next drop at its end")
         add(echoOut(out, incoming, ratio, earliest, tailRoomMs), 2.0f, "voices to the end")
       }
       // Short, showy transitions sounded rushed to the user: only when asked for (the PC bench).
@@ -298,7 +310,8 @@ object AutomixPlanner {
     val swapMs = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
     val outOk = out.lastVocalMs?.let { it <= swapMs + out.periodMs } ?: true
     val inSwap = plan.incomingStartMs + plan.overlapMs * plan.bassSwapAt * plan.incomingSpeed
-    val inOk = incoming.firstVocalMs?.let { it >= inSwap - incoming.periodMs } ?: true
+    // With stems the next song's vocals wait for their line: only the outgoing ones matter.
+    val inOk = withStems || incoming.firstVocalMs?.let { it >= inSwap - incoming.periodMs } ?: true
     return outOk && inOk
   }
 
@@ -427,6 +440,9 @@ object AutomixPlanner {
       outLoop = Loop(end, listOf(Loop.Piece(loopBeats * beat, repeats))),
     )
   }
+
+  /** Set by [plan] for the call (the planner is single-threaded per call; see [plan]'s stems). */
+  @Volatile private var withStems = false
 
   /** Tempo ratio folded by octaves (a 70 BPM song against a 140 BPM one is a 1:1 match). */
   fun foldRatio(raw: Float): Float {
@@ -564,8 +580,9 @@ object AutomixPlanner {
     var incomingStart =
       (incoming.dropMs ?: incoming.trustedMixInMs)?.let { (it - cueBeat * inPeriod).coerceAtLeast(inFirstBar) }
         ?.coerceAtMost(MAX_MIX_IN_MS.toDouble()) ?: inFirstBar
-    // Its first voice only once it has taken over (after the swap), at best after the blend.
-    incoming.firstVocalMs?.toDouble()?.let { firstLine ->
+    // Its first voice only once it has taken over (after the swap), at best after the blend
+    // (with stems its vocals wait for their line anyway).
+    incoming.firstVocalMs?.toDouble()?.takeIf { !withStems }?.let { firstLine ->
       if (firstLine < incomingStart + swapBeatGuess * inPeriod) {
         incomingStart = snapDown(firstLine - beats * inPeriod, incoming.headBars, inBar).coerceAtLeast(inFirstBar)
       }
