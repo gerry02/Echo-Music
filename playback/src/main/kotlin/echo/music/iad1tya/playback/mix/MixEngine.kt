@@ -111,6 +111,9 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   /** The stem mix of the outgoing song, when the transition has stems. */
   private var stemOut: StemOutgoing? = null
   private var stemBars = 8f
+  /** The transition's loudness corrections, per [StemLoudness.STEP] frames from the trigger. */
+  private var loudness: FloatArray? = null
+
   /** The next song's frame by which its vocals are in: the handover waits for it. */
   private var revealUntil = Long.MIN_VALUE
 
@@ -194,6 +197,14 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
         StemMixSource(nextSong, stems.second, stemCurves, incStart, msToFrames(plan.overlapMs) * speed, rate, channels)
       } else null
     revealUntil = stemIn?.revealEnd ?: Long.MIN_VALUE
+    loudness =
+      if (stems != null && stemCurves != null && stemIn != null) {
+        StemLoudness.plan(
+          stems.first, stems.second, stemCurves, stemIn,
+          triggerFrame, blendFrames, maxOf(fillFrames, easeFrames),
+          incStart, speed,
+        )
+      } else null
     inc.start(stemIn ?: nextSong, incStart, speed)
     plan.outLoop?.let { l ->
       loopEndF = (l.endMs * rate / 1000.0).roundToLong()
@@ -245,6 +256,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     loopPlayed = 0L
     incLoop = null
     stemOut = null
+    loudness = null
     revealUntil = Long.MIN_VALUE
   }
 
@@ -480,7 +492,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
           val repl = src.copyOfRange(o, o + n * channels)
           // Past its window the outgoing song is over: nothing of the player's audio comes back.
           so.block(t, n, bar, fillLeft, repl, 0)
-          stemStrips()
+          stemStrips(t - triggerFrame)
           if (stripA.gain > AUDIBLE && stripB.gain > AUDIBLE) bothAudibleFrames += n
           stripA.processAdd(repl, 0, result, f * channels, n)
           val b = inc.take(n, channels)
@@ -639,9 +651,10 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   }
 
   /** With stems the strips only carry each song's level (and no EQ or filters). */
-  private fun stemStrips() {
-    stripA.gain = if (switched) outgoingLevel else 1f
-    stripB.gain = if (switched) 1f else nextLevel
+  private fun stemStrips(sinceTrigger: Long) {
+    val corr = loudness?.let { l -> l.getOrElse((sinceTrigger / StemLoudness.STEP).toInt()) { 1f } } ?: 1f
+    stripA.gain = (if (switched) outgoingLevel else 1f) * corr
+    stripB.gain = (if (switched) 1f else nextLevel) * corr
     for (s in arrayOf(stripA, stripB)) {
       s.bassCut = 0f
       s.midCut = 0f

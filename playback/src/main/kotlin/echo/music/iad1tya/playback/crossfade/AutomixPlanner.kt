@@ -648,6 +648,8 @@ object AutomixPlanner {
     var beats = ((to - from) / beat).roundToLong().toInt() / 16 * 16
     while (beats > 16 && beats * beat > MAX_LONG_BLEND_MS) beats -= 16
     if (beats < 16 || from + beats * beat > out.durationMs - roomAfter(speed, tailRoomMs)) return null
+    // Only a long one (the user liked 31 s, not 15 s: too short to carry the next song's build).
+    if (beats * beat < MIN_BREAKDOWN_BLEND_MS) return null
     val inPeriod = incoming.periodMs
     val inBar = 4 * inPeriod
     val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, inBar)
@@ -655,6 +657,7 @@ object AutomixPlanner {
     val dropAt = snapNearest(drop, incoming.headBars, inBar)
     // As long as the next song's intro lasts: the blend is its build to the drop.
     while (beats > 16 && dropAt - beats * inPeriod < inFirstBar - inPeriod) beats -= 16
+    if (beats * beat < MIN_BREAKDOWN_BLEND_MS) return null
     val start = dropAt - beats * inPeriod
     if (start < inFirstBar - inPeriod) return null
     val trigger = to - beats * beat
@@ -758,6 +761,8 @@ object AutomixPlanner {
   private const val MAX_DROP_MS = 75_000L
   /** A breakdown this far into the song may be where a DJ leaves it. */
   private const val LATE_BREAKDOWN_SHARE = 0.65
+  /** The shortest breakdown blend. */
+  private const val MIN_BREAKDOWN_BLEND_MS = 24_000.0
   /** Sections quieter than this (of 100) are not looped. */
   private const val MIN_LOOP_ENERGY = 30
   /** Room the player needs after a transition that does not stretch the next song. */

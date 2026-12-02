@@ -63,7 +63,7 @@ class StemCurves(val bars: Float, val cueBar: Float, val outLastLineBar: Float?,
     dst[VOCALS] = floored(fo(b, vStart, minOf(bars, vStart + 0.5f * k)))
     dst[DRUMS] = floored(0.68f * fo(b, tail, bars) + 0.32f * fo(b, maxOf(3f * k, cueBar - 2.5f * k), tail))
     // One bassline at a time: the outgoing one goes over the bar before the cue, no floor.
-    dst[BASS] = fo(b, maxOf(2f * k, cueBar - 1f * k), minOf(7.7f * k, cueBar + 0.15f * k))
+    dst[BASS] = fo(b, maxOf(1f * k, cueBar - 2f * k), minOf(7.7f * k, cueBar + 0.15f * k))
     dst[OTHER] = floored(0.72f * fo(b, tail, bars) + 0.28f * fo(b, 2f * k, tail))
     dst[DARK] = OUT_DARK_SWEEP * fi(b, 4f * k, 6.5f * k) * fo(b, 7f * k, bars)
   }
@@ -74,7 +74,7 @@ class StemCurves(val bars: Float, val cueBar: Float, val outLastLineBar: Float?,
     val rhythmEnd = minOf(7.7f * k, cueBar + 0.15f * k)
     dst[VOCALS] = 0f
     dst[DRUMS] = fi(b, 0.75f * k, rhythmEnd)
-    dst[BASS] = fi(b, maxOf(2f * k, cueBar - 1f * k), rhythmEnd)
+    dst[BASS] = fi(b, maxOf(1f * k, cueBar - 2f * k), rhythmEnd)
     dst[OTHER] = fi(b, 0.35f * k, bedEnd)
     // High-pass sweeps (cutoff, not wet/dry): about 250 Hz on its other parts, 120 Hz on its drums,
     // down to nothing a bar before the cue.
@@ -90,9 +90,10 @@ class StemCurves(val bars: Float, val cueBar: Float, val outLastLineBar: Float?,
     const val OTHER = 3
     const val DARK = 4
     /** On [ChannelStrip]'s sweep scales: ~250 Hz, ~120 Hz high-pass; ~6 kHz low-pass. */
-    const val IN_OTHER_SWEEP = 0.67f
-    const val IN_DRUMS_SWEEP = 0.47f
-    const val OUT_DARK_SWEEP = 0.36f
+    // Off: with stems the layers are made by their levels; the user heard the filters as cheap.
+    const val IN_OTHER_SWEEP = 0f
+    const val IN_DRUMS_SWEEP = 0f
+    const val OUT_DARK_SWEEP = 0f
   }
 }
 
@@ -177,7 +178,8 @@ class StemMixSource(
     return got
   }
 
-  private fun vocalGain(f: Long): Float {
+  /** The next song's vocal gain at its frame [f]. */
+  fun vocalGain(f: Long): Float {
     if (f < revealAt - lead) return 0f
     if (f < revealAt) return 0.4f * smooth((f - (revealAt - lead)).toFloat() / lead)
     if (f < revealEnd) return 0.4f + 0.6f * smooth((f - revealAt).toFloat() / tailLen)
@@ -270,3 +272,119 @@ class StemOutgoing(private val window: StemWindow, private val curves: StemCurve
 
 /** Frames per step of the stems' gains (the strips ease within it). */
 const val SUB = 64
+
+/**
+ * The transition's loudness ridden smoothly from the outgoing song's level to the next one's, after
+ * automix-engine's smooth_loudness_control (LGPL-2.1; reimplemented): both songs' stems are known
+ * before the blend, so it is worked out ahead. In 100 ms steps: the blend as it will sound (stems
+ * times their gains), its level against a straight line from the outgoing song's level to the next
+ * one's; the correction kept within -3..+5 dB, smoothed (Gaussian, 2 steps), eased to none over
+ * 0.5 s at both ends. Without it the next song's drop on the cue, with the outgoing one still most
+ * of the way up, lands 4-5 dB loud: the "dry" entry the user heard.
+ */
+object StemLoudness {
+  const val STEP = 4_800
+
+  /**
+   * Corrections for each [STEP] frames of the transition from the outgoing song's frame [trigger]:
+   * the blend ([blendFrames]) and the settling after it ([afterFrames]). The next song's frames
+   * advance at [speed] in the blend, then at 1.
+   */
+  fun plan(
+    out: StemWindow,
+    inc: StemWindow,
+    curves: StemCurves,
+    nextSong: StemMixSource,
+    trigger: Long,
+    blendFrames: Long,
+    afterFrames: Long,
+    incStart: Long,
+    speed: Double,
+  ): FloatArray {
+    val total = blendFrames + afterFrames
+    val n = (total / STEP).toInt().coerceAtLeast(1)
+    val mixPow = DoubleArray(n)
+    val outPow = DoubleArray(n)
+    val inPow = DoubleArray(n)
+    val og = FloatArray(5)
+    val ig = FloatArray(6)
+    val sub = 480
+    for (k in 0 until n) {
+      var sm = 0.0
+      var so = 0.0
+      var si = 0.0
+      var v = k.toLong() * STEP
+      while (v < (k + 1L) * STEP) {
+        val bar = (v.toDouble() / blendFrames * curves.bars).toFloat()
+        val fillLeft =
+          if (v < blendFrames) 1f
+          else (1f - ((v - blendFrames).toFloat() / afterFrames.coerceAtLeast(1)).coerceIn(0f, 1f)).let { it * it * (3 - 2 * it) }
+        curves.outgoing(bar, fillLeft, og)
+        if (v < blendFrames) curves.incoming(bar, ig) else { ig[0] = 1f; ig[1] = 1f; ig[2] = 1f; ig[3] = 1f }
+        for (j in 0 until sub) {
+          val vv = v + j
+          val of = trigger + vv
+          val inf = incStart + (if (vv < blendFrames) vv * speed else blendFrames * speed + (vv - blendFrames)).toLong()
+          var o = 0.0
+          var full = 0.0
+          if (out.covers(of)) {
+            val w = (of - out.startFrame).toInt()
+            for (c in 0..1) {
+              o += out.vocals[c][w] * og[0] + out.drums[c][w] * og[1] + out.bass[c][w] * og[2] + out.other[c][w] * og[3]
+              full += out.vocals[c][w] + out.drums[c][w] + out.bass[c][w] + out.other[c][w]
+            }
+          }
+          var i = 0.0
+          var ifull = 0.0
+          if (inc.covers(inf)) {
+            val w = (inf - inc.startFrame).toInt()
+            val vg = nextSong.vocalGain(inf)
+            for (c in 0..1) {
+              i += inc.vocals[c][w] * vg + inc.drums[c][w] * ig[1] + inc.bass[c][w] * ig[2] + inc.other[c][w] * ig[3]
+              ifull += inc.vocals[c][w] + inc.drums[c][w] + inc.bass[c][w] + inc.other[c][w]
+            }
+          }
+          sm += (o + i) * (o + i) / 4
+          so += full * full / 4
+          si += ifull * ifull / 4
+        }
+        v += sub
+      }
+      mixPow[k] = sm / STEP
+      outPow[k] = so / STEP
+      inPow[k] = si / STEP
+    }
+    fun rms(x: Double) = kotlin.math.sqrt(x)
+    val edge = maxOf(2, n / 8)
+    val refOut = outPow.take(edge).map(::rms).sorted().let { it[it.size / 2] }
+    val refIn = inPow.takeLast(edge).filter { it > 0 }.map(::rms).sorted().let { if (it.isEmpty()) refOut else it[it.size / 2] }
+    val lo = 10.0.pow(-3.0 / 20)
+    val hi = 10.0.pow(5.0 / 20)
+    val corr = DoubleArray(n) { k ->
+      val target = refOut + (refIn - refOut) * k / (n - 1).coerceAtLeast(1)
+      val cur = rms(mixPow[k])
+      if (cur < 1e-6) 1.0 else (target / cur).coerceIn(lo, hi)
+    }
+    // Gaussian smoothing, sigma 2 steps.
+    val smooth = DoubleArray(n) { k ->
+      var a = 0.0
+      var w = 0.0
+      for (d in -6..6) {
+        val j = (k + d).coerceIn(0, n - 1)
+        val g = kotlin.math.exp(-d * d / 8.0)
+        a += corr[j] * g
+        w += g
+      }
+      a / w
+    }
+    // Eased to none over 0.5 s at both ends.
+    val taper = 5
+    return FloatArray(n) { k ->
+      val e = minOf(k, n - 1 - k).coerceAtMost(taper).toDouble() / taper
+      val t = kotlin.math.sin(e * Math.PI / 2).let { it * it }
+      (1.0 + (smooth[k] - 1.0) * t).toFloat()
+    }
+  }
+
+  private fun Double.pow(x: Double) = Math.pow(this, x)
+}

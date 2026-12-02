@@ -87,13 +87,14 @@ class TransitionChoiceTest {
         Section(192_250, 200_250, Kind.OUTRO, 10),
       )
     val out = track(sections = sections, lastVocal = 192_000)
-    val next = track(sections = radioEdit, firstVocal = 20_000)
+    val longIntro = listOf(Section(0, 40_250, Kind.INTRO, 40), Section(40_250, 56_250, Kind.DROP, 95), Section(56_250, 200_250, Kind.BODY, 90))
+    val next = track(sections = longIntro, firstVocal = 45_000)
     val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
     assertTrue(plan.reason, plan.reason.contains("breakdown"))
-    // 16 s of the next song's intro: a 32-beat blend ending where the breakdown does.
-    assertEquals(176_250L - 16_000, plan.triggerMs)
-    assertEquals(16_000L, plan.overlapMs)
-    assertEquals(250L, plan.incomingStartMs)
+    // The whole breakdown (64 beats, 32 s), the next song's drop where it ends.
+    assertEquals(144_250L, plan.triggerMs)
+    assertEquals(32_000L, plan.overlapMs)
+    assertEquals(8_250L, plan.incomingStartMs)
   }
 
   @Test
