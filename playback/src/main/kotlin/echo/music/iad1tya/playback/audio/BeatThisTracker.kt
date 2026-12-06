@@ -33,9 +33,13 @@ class BeatThisTracker(melModel: ByteArray, beatModel: ByteArray) : BeatTracker, 
 
   override fun track(pcm: MonoPcm): TrackedBeats? {
     if (pcm.samples.size < pcm.sampleRate * 4) return null
+    // A window longer than this is cut: the model runs in 30 s chunks and a longer input only costs
+    // memory, and a native allocation failure takes the whole process down.
+    val cap = MAX_INPUT_S * pcm.sampleRate
+    val source = if (pcm.samples.size > cap) pcm.samples.copyOf(cap) else pcm.samples
     val audio =
-      if (pcm.sampleRate == RATE) pcm.samples
-      else Resampler(pcm.sampleRate, RATE, 1).let { r -> r.process(pcm.samples, 0, pcm.samples.size) }
+      if (pcm.sampleRate == RATE) source
+      else Resampler(pcm.sampleRate, RATE, 1).let { r -> r.process(source, 0, source.size) }
     val spect = logMel(audio) ?: return null
     val frames = spect.size / MELS
     val (beat, down) = logits(spect, frames)
@@ -127,5 +131,7 @@ class BeatThisTracker(melModel: ByteArray, beatModel: ByteArray) : BeatTracker, 
     private const val MELS = 128
     private const val CHUNK = 1500
     private const val BORDER = 6
+    /** The longest stretch handed to the models at once (analyzed windows are 30 s at most). */
+    private const val MAX_INPUT_S = 40
   }
 }

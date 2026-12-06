@@ -7,6 +7,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,7 @@ class AnalysisQueueTest {
     var limits = AnalysisQueue.Limits()
     var running = 0
     var maxRunning = 0
+    var nowMs = 0L
 
     fun queue() =
       AnalysisQueue(
@@ -34,6 +36,7 @@ class AnalysisQueueTest {
         },
         limits = { limits },
         log = { logs += it },
+        now = { nowMs },
       )
   }
 
@@ -63,44 +66,58 @@ class AnalysisQueueTest {
   }
 
   @Test
-  fun onLowBatteryOnlyTheNextSongUntilItLifts() = runTest {
+  fun aLowBatteryDoesNotSlowTheLookAheadDown() = runTest {
     val f = Fake()
     f.limits = AnalysisQueue.Limits(lowBattery = true)
     val q = f.queue()
     start(q)
     q.setUpcoming(listOf("b", "c", "d"))
     advanceTimeBy(10_000)
-    assertEquals(listOf("b"), f.analyzed)
-    assertTrue(f.logs.toString(), f.logs.any { "low battery" in it })
-    f.limits = AnalysisQueue.Limits()
-    q.wake()
-    advanceTimeBy(10_000)
+    // The whole queue is analyzed as asked; a low battery only shows in the log.
     assertEquals(listOf("b", "c", "d"), f.analyzed)
+    assertTrue(f.logs.toString(), f.logs.any { "low battery" in it })
   }
 
   @Test
-  fun theLimitsAreCheckedAgainByThemselves() = runTest {
+  fun theLookAheadIsCheckedAgainByItself() = runTest {
     val f = Fake()
-    f.limits = AnalysisQueue.Limits(dataSaver = true)
     val q = f.queue()
     start(q)
-    q.setUpcoming(listOf("b", "c"))
+    q.setUpcoming(listOf("b"))
     advanceTimeBy(5_000)
     assertEquals(listOf("b"), f.analyzed)
-    f.limits = AnalysisQueue.Limits()
+    // A song that cannot be analysed does not hold the queue back, and the look-ahead keeps going
+    // by itself (the periodic re-check picks up whatever is next).
+    f.failing += "c"
+    q.setUpcoming(listOf("b", "c", "d"))
     advanceTimeBy(AnalysisQueue.RECHECK_MS + 5_000)
-    assertEquals(listOf("b", "c"), f.analyzed)
+    assertTrue(f.analyzed.toString(), "c" in f.analyzed)
   }
 
+  /** A metered network no longer caps the look-ahead: the Mix warns about data when it is on. */
   @Test
-  fun onMobileDataOnlyTheNextFew() = runTest {
+  fun onMobileDataTheWholeQueueIsAnalyzed() = runTest {
     val f = Fake()
     f.limits = AnalysisQueue.Limits(metered = true)
     val q = f.queue()
     start(q)
     q.setUpcoming(listOf("b", "c", "d", "e", "f"))
     advanceTimeBy(20_000)
-    assertEquals(listOf("b", "c", "d"), f.analyzed)
+    assertEquals(listOf("b", "c", "d", "e", "f"), f.analyzed)
+  }
+
+  @Test
+  fun theProgressTheScreenShowsCountsWhatWasAnalyzed() = runTest {
+    val f = Fake()
+    val q = f.queue()
+    start(q)
+    q.setUpcoming(listOf("b", "c", "d"))
+    advanceTimeBy(2_500)
+    assertEquals(2, q.progress.value.ready)
+    assertEquals(3, q.progress.value.total)
+    advanceTimeBy(10_000)
+    assertEquals(3, q.progress.value.ready)
+    assertTrue(q.progress.value.complete)
   }
 
   @Test
@@ -127,5 +144,42 @@ class AnalysisQueueTest {
     runCurrent()
     assertEquals(listOf("b", "c", "c", "d"), f.analyzed)
     assertTrue(f.logs.toString(), "analysis queue: 2/3 ready" in f.logs)
+  }
+
+  /**
+   * A failure used to remove the song from the look-ahead for the rest of the session (a dropped
+   * connection or a fetch cut short), so the queue never got analyzed ahead.
+   */
+  @Test
+  fun aSongThatFailedIsTriedAgainAfterTheCooldown() = runTest {
+    val f = Fake()
+    f.failing += "b"
+    val q = f.queue()
+    start(q)
+    q.setUpcoming(listOf("b"))
+    advanceTimeBy(20_000)
+    assertEquals(listOf("b", "b"), f.analyzed)
+    // Within the cooldown the song is left alone, whatever wakes the queue.
+    f.nowMs += AnalysisQueue.RETRY_AFTER_MS / 2
+    q.wake()
+    advanceTimeBy(5_000)
+    assertEquals(listOf("b", "b"), f.analyzed)
+    // After it, the song is analyzed again and then counts as ready.
+    f.nowMs += AnalysisQueue.RETRY_AFTER_MS
+    f.failing -= "b"
+    q.wake()
+    advanceTimeBy(20_000)
+    assertEquals(listOf("b", "b", "b"), f.analyzed)
+  }
+
+  @Test
+  fun aStoredFailureIsNotAnAnalysis() {
+    val version = 8
+    // No tempo stored: a failure, whatever its version says.
+    assertFalse(AnalysisQueue.analysisIsReady(version, 0f, version, cutShort = false))
+    assertFalse(AnalysisQueue.analysisIsReady(version - 1, 128f, version, cutShort = false))
+    assertTrue(AnalysisQueue.analysisIsReady(version, 128f, version, cutShort = false))
+    // A file cut short still has its grid.
+    assertTrue(AnalysisQueue.analysisIsReady(version - 1, 128f, version, cutShort = true))
   }
 }

@@ -19,26 +19,39 @@ class AnalysisQueue(
   private val analyze: suspend (String) -> Boolean,
   private val limits: () -> Limits = { Limits() },
   private val log: (String) -> Unit = {},
+  /** Time source: a failure cooldown is measured, and tested, on it. */
+  private val now: () -> Long = { System.currentTimeMillis() },
 ) {
   data class Limits(
     val lowBattery: Boolean = false,
     val dataSaver: Boolean = false,
     val metered: Boolean = false,
   ) {
-    /** How many of the songs to come may be analyzed now. */
+    /**
+     * How many of the songs to come may be analyzed now: all of them, always. The Mix warns about
+     * data and battery when it is turned on, and the user asks for the whole queue to be analyzed;
+     * a low battery no longer slows that down either. [lowBattery] only says so in the log.
+     */
     val ahead: Int
-      get() =
-        when {
-          lowBattery || dataSaver -> 1
-          metered -> METERED_AHEAD
-          else -> Int.MAX_VALUE
-        }
+      get() = Int.MAX_VALUE
   }
+
+  /** How far the look-ahead has got, for the screen: the songs still to come and those analyzed. */
+  data class Progress(val ready: Int, val total: Int) {
+    val complete: Boolean
+      get() = total == 0 || ready >= total
+  }
+
+  private val _progress = kotlinx.coroutines.flow.MutableStateFlow(Progress(0, 0))
+
+  /** The songs analyzed out of those still to come, as a state the screen can collect. */
+  val progress: kotlinx.coroutines.flow.StateFlow<Progress> = _progress
 
   @Volatile private var upcoming: List<String> = emptyList()
   private val wakeUp = Channel<Unit>(Channel.CONFLATED)
   private val ready = HashSet<String>()
   private val tries = HashMap<String, Int>()
+  private val failedAt = HashMap<String, Long>()
   private var lastProgress: String? = null
 
   /** The songs still to come, in play order, the next one first. */
@@ -54,6 +67,17 @@ class AnalysisQueue(
     wakeUp.trySend(Unit)
   }
 
+  /**
+   * Set while a transition is being prepared or running: the analysis (a neural beat tracker and a
+   * decode of megabytes) starves the audio path, and an underrun is heard as a glitch right in the
+   * blend. It resumes where it left off.
+   */
+  @Volatile var suspended = false
+    set(value) {
+      field = value
+      if (!value) wakeUp.trySend(Unit)
+    }
+
   /** Runs until cancelled. */
   suspend fun run() {
     while (true) {
@@ -66,7 +90,12 @@ class AnalysisQueue(
         if (e is kotlinx.coroutines.CancellationException) throw e
         false
       }
-      if (ok) ready += id else tries[id] = (tries[id] ?: 0) + 1
+      if (ok) {
+        ready += id
+      } else {
+        tries[id] = (tries[id] ?: 0) + 1
+        failedAt[id] = now()
+      }
       if (!ok) log("analysis queue: $id failed (try ${tries[id]} of $MAX_TRIES)")
       progress()
     }
@@ -74,11 +103,18 @@ class AnalysisQueue(
 
   /** The first song to come, within the limits, not analyzed yet and not given up on. */
   internal suspend fun nextToAnalyze(): String? {
+    // A transition is being prepared or is running: the audio path has the phone to itself.
+    if (suspended) return null
     val list = upcoming
     val allowed = list.take(limits().ahead)
     for (id in allowed) {
       if (id in ready) continue
-      if ((tries[id] ?: 0) >= MAX_TRIES) continue
+      if ((tries[id] ?: 0) >= MAX_TRIES) {
+        // A dropped connection, a fetch cut short or a song that took too long must not keep it
+        // unanalyzed for the whole session: after the cooldown it is tried again.
+        if (now() - (failedAt[id] ?: 0L) < RETRY_AFTER_MS) continue
+        tries[id] = 0
+      }
       if (isReady(id)) {
         ready += id
         continue
@@ -89,17 +125,20 @@ class AnalysisQueue(
     return null
   }
 
-  private fun progress() {
+  private suspend fun progress() {
     val list = upcoming
-    val line = "analysis queue: ${list.count { it in ready }}/${list.size} ready" +
-      limits().let { l ->
-        when {
-          l.lowBattery -> " (low battery: only the next song)"
-          l.dataSaver -> " (data saver: only the next song)"
-          l.metered && list.size > METERED_AHEAD -> " (mobile data: the next $METERED_AHEAD songs)"
-          else -> ""
-        }
+    // Counted against the stored analyses, not just this session's: the screen's "N of M" must say
+    // how much of the queue is analysed, and a song analysed in a previous session is analysed.
+    var readyNow = 0
+    for (id in list) {
+      if (id in ready || isReady(id)) {
+        ready += id
+        readyNow++
       }
+    }
+    _progress.value = Progress(readyNow, list.size)
+    val line = "analysis queue: $readyNow/${list.size} ready" +
+      if (limits().lowBattery) " (low battery: it does not change the look-ahead)" else ""
     if (line != lastProgress) {
       lastProgress = line
       log(line)
@@ -107,8 +146,21 @@ class AnalysisQueue(
   }
 
   companion object {
-    const val METERED_AHEAD = 3
     const val MAX_TRIES = 2
     const val RECHECK_MS = 60_000L
+    /** How long a song that failed waits before it is tried again (still once per session rounds). */
+    const val RETRY_AFTER_MS = 10 * 60_000L
+
+    /**
+     * Whether a stored row counts as a finished analysis. A stored failure (no tempo) never does:
+     * it would keep the song out of every analysis for good. A song whose fetch was cut short has
+     * its grid already, so it counts.
+     */
+    fun analysisIsReady(
+      analysisVersion: Int,
+      bpm: Float,
+      currentVersion: Int,
+      cutShort: Boolean,
+    ): Boolean = bpm > 0f && (analysisVersion >= currentVersion || cutShort)
   }
 }

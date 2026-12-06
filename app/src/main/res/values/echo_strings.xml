@@ -334,6 +334,10 @@
     <string name="mix_ask_pick_best">Mix on. Also play next, among the coming songs, the one that mixes best (tempo and key)?</string>
     <string name="mix_ask_pick_best_yes">Yes, pick the best</string>
     <string name="mix_ask_pick_best_no">No, keep the order</string>
+    <string name="mix_data_warning">The Mix analyzes the songs still to come ahead of time: it uses data and battery, more on mobile data.</string>
+    <string name="mix_analysis_progress">Analysis: %1$d of %2$d songs</string>
+    <string name="mix_analysis_done">All %1$d songs analyzed</string>
+    <string name="mix_activate">Turn on</string>
     <string name="mix_pick_best_always">Always pick the best next song with the Mix</string>
     <string name="mix_pick_best_always_desc">Pressing Mix also turns this on, without asking</string>
     <string name="mix_source_desc">DJ-mix the songs playing now, on the beat when their tempos are close (this listening only)</string>

@@ -98,14 +98,16 @@ class TransitionChoiceTest {
   }
 
   @Test
-  fun farTemposAndAVoiceToTheEndEchoOut() {
+  fun farTemposAndAVoiceToTheEndCutOnTheOne() {
     val hot = listOf(Section(0, 64_250, Kind.DROP, 95), Section(64_250, 200_250, Kind.BODY, 90))
     val out = track(sections = radioEdit, lastVocal = 190_000)
     val next = track(bpm = 92f, sections = hot, firstVocal = 500)
     val plan = AutomixPlanner.plan(out, next, positionMs = 100_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
-    // Tempos apart and a voice to the end: the long echo out, never a cut.
-    assertEquals(plan.reason, Style.ECHO_OUT, plan.style)
-    assertEquals(192_250L - 14_000, plan.triggerMs)
+    // Tempos apart and a verse to the end: nothing is laid over anything — a blend of a rap pair
+    // gave the two voices at once, and it was heard. Cut on the one, at the phrase's end.
+    assertEquals(plan.reason, Style.CUT, plan.style)
+    assertTrue("${plan.triggerMs}", plan.triggerMs <= 192_250L)
+    assertTrue("${plan.overlapMs} ms", plan.overlapMs <= 1_000L)
   }
 
   @Test

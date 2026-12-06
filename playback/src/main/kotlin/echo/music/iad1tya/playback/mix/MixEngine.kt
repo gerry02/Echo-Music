@@ -134,6 +134,8 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   private var playerBufferFrames = 0
   private var lastMatchScore = 0.0
   private var differentAudio = false
+  /** Whether the player landing behind at the hand-over was already noted. */
+  private var behindNoted = false
   private var firstPlayerQ = 0L
   private var matchOffset: Long? = null
 
@@ -242,6 +244,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     playerBufferFrames = 0
     matchOffset = null
     differentAudio = false
+    behindNoted = false
     loopEndF = Long.MAX_VALUE
     loopPieces = emptyList()
     loopMaxLen = 0
@@ -588,7 +591,19 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
       if (gap == frames) return mixAfterSwitch(raw.copyOf(produced * channels), produced)
     } else {
       val behind = wantPlayer - playerBufferStart
-      if (behind > playerBufferFrames - rate / 100) return FloatArray(0)
+      if (behind > playerBufferFrames - rate / 100) {
+        // The player landed behind: not enough of its audio has arrived yet to skip what it
+        // missed, so nothing is written for this block until it has caught up (a short hole).
+        // Playing our own decode here instead would move the engine further ahead of the player
+        // at the same rate as the player's buffer grows, so the two could never line up again.
+        // The hand-over lead is what keeps this case rare (it is measured on the phone, where a
+        // fixed one left the blend short of audio right as the real track took over).
+        if (!behindNoted) {
+          behindNoted = true
+          note += "; the player landed ${behind - playerBufferFrames} frames behind, waiting for it"
+        }
+        return FloatArray(0)
+      }
       dropPlayer(behind.toInt())
     }
     val fade = (if (differentAudio) WEAK_FADE_FRAMES else rate / 200).coerceAtMost(playerBufferFrames)

@@ -45,15 +45,18 @@ class AutomixPlannerTest {
   }
 
   @Test
-  fun closeTemposBeatMatchFromTheOutroOnABar() {
-    val plan = AutomixPlanner.plan(track(), track(bpm = 124f), positionMs = 60_000, fadeMs = 5_000)!!
+  fun closeTemposBeatMatchForSixteenBarsWhereTheSongAllowsIt() {
+    // A long outro holds the 16 bars the bench's previews ran: here the outro is 17 s, so the blend
+    // is placed from the end back instead of from the outro's start (it used to drop in for the
+    // last two bars).
+    val long = track(durationMs = 240_000, mixOut = 200_250, lastSound = 238_000, confidence = 0.95f)
+    val plan =
+      AutomixPlanner.plan(long, track(bpm = 124f, confidence = 0.95f), positionMs = 60_000, fadeMs = 5_000)!!
     assertEquals(Style.BEAT_MATCH, plan.style)
-    assertEquals(182_250L, plan.triggerMs)
     assertEquals(120f / 124f, plan.incomingSpeed, 0.0001f)
-    // The blend ends before the outgoing stream does.
-    assertTrue(plan.triggerMs + plan.overlapMs <= 199_700)
-    // Close tempos get the long blend: 8 bars.
-    assertTrue("${plan.overlapMs}", plan.overlapMs >= 16_000)
+    assertEquals(32_000L, plan.overlapMs)
+    assertOnGrid(plan.triggerMs, 250.0, 2_000.0)
+    assertTrue(plan.triggerMs + plan.overlapMs <= 239_700)
   }
 
   @Test
@@ -96,11 +99,13 @@ class AutomixPlannerTest {
   }
 
   @Test
-  fun farTemposGetALongFilteredFadeTheirDrumsNeverTogether() {
+  fun farTemposGetAShortFilteredSwapTheirDrumsNeverTogether() {
     val plan = AutomixPlanner.plan(track(), track(bpm = 90f), positionMs = 60_000, fadeMs = 6_000)!!
     assertEquals(Style.SMOOTH, plan.style)
     assertEquals(1f, plan.incomingSpeed)
-    assertEquals(AutomixPlanner.FILTERED_BLEND_MS, plan.overlapMs)
+    // A quarter apart: the two grids are out of phase within a bar or two, so the fade is short —
+    // a swap, not the sixteen seconds of both drum kits fighting it used to be.
+    assertTrue("${plan.overlapMs}", plan.overlapMs < AutomixPlanner.FILTERED_BLEND_MS)
     // The outgoing song is dull (drums and highs under the low-pass) before the next one is up.
     val early = AutomixPlanner.mixAt(plan, 0.3f)
     assertTrue(early.outLowPass > 0.5f)
@@ -110,6 +115,18 @@ class AutomixPlannerTest {
       val m = AutomixPlanner.mixAt(plan, i / 100f)
       assertTrue(m.outBassCut + m.inBassCut >= 0.99f)
     }
+  }
+
+  @Test
+  fun temposApartLeaveOnTheEchoInsteadOfALongFade() {
+    // Two songs with a phrase to leave on: the outgoing song ends on the last beat of its phrase,
+    // the echo rings over the next one's first beat. No common tempo needed, and no fade of two
+    // grids drifting apart.
+    val out = outgoingWithSections()
+    val incoming = track(bpm = 76f, mixIn = 15_000, durationMs = 240_000)
+    val plan = AutomixPlanner.plan(out, incoming, 60_000, 6_000)!!
+    assertEquals(Style.ECHO_OUT, plan.style)
+    assertTrue(plan.reason, plan.reason.contains("tempos apart"))
   }
 
   @Test
@@ -142,16 +159,35 @@ class AutomixPlannerTest {
 
   @Test
   fun lateReplanShrinksTheBlendInWholeBars() {
-    val plan = AutomixPlanner.plan(track(), track(), positionMs = 191_000, fadeMs = 5_000)!!
+    val plan = AutomixPlanner.plan(track(), track(), positionMs = 187_000, fadeMs = 5_000)!!
     assertEquals(Style.BEAT_MATCH, plan.style)
-    assertTrue(plan.triggerMs >= 192_000)
+    assertTrue("trigger ${plan.triggerMs}", plan.triggerMs >= 188_000)
     assertTrue(plan.triggerMs + plan.overlapMs <= 199_700)
+    // Whole bars, and never shorter than four of them: a shorter "blend" is a snatch.
     assertEquals(0.0, (plan.overlapMs / 2000.0) % 1.0, 0.001)
+    assertTrue("${plan.overlapMs}", plan.overlapMs >= 8_000)
+    // Tighter than that and there is no blend to place: the cut or the plain crossfade says it.
+    assertNull(AutomixPlanner.plan(track(), track(), positionMs = 194_000, fadeMs = 5_000))
   }
 
   @Test
   fun tooLateForAnything() {
     assertNull(AutomixPlanner.plan(track(), track(), positionMs = 198_800, fadeMs = 5_000))
+  }
+
+  @Test
+  fun aSeekIntoTheLastSecondsGetsNoFilteredBlend() {
+    // Tempos far apart: only a filtered fade can be planned, and it starts at an arbitrary point of
+    // the phrase. Landing in its last seconds (a seek) and mixing right there sounded out of tempo,
+    // so nothing is planned and the song gets the plain crossfade.
+    assertNull(
+      AutomixPlanner.plan(track(bpm = 90f), track(), positionMs = 191_000, fadeMs = 5_000),
+    )
+    // The same pair, planned with room before the end, blends as usual.
+    assertEquals(
+      Style.SMOOTH,
+      AutomixPlanner.plan(track(bpm = 90f), track(), 60_000, 5_000)!!.style,
+    )
   }
 
   @Test
@@ -207,16 +243,20 @@ class AutomixPlannerTest {
       assertTrue("${plan.style} at ${plan.triggerMs}", plan.triggerMs >= 300_000)
       assertTrue(plan.triggerMs + plan.overlapMs <= 359_700)
     }
-    // A real outro in the last minute is used.
+    // A real outro in the last minute is used: the blend starts on it (12 bars there, whatever the
+    // room left before the stream ends).
     val real = AutomixPlanner.plan(track(durationMs = 360_000, mixOut = 330_250, lastSound = 358_000), track(), 30_000, 6_000)!!
     assertEquals(330_250L, real.triggerMs)
+    assertTrue(real.triggerMs + real.overlapMs <= 359_700)
   }
 
   @Test
   fun shortSongKeepsItsLastQuarterRule() {
     val out = track(durationMs = 120_000, mixOut = 40_250, lastSound = 118_000)
     val plan = AutomixPlanner.plan(out, track(), positionMs = 10_000, fadeMs = 5_000)!!
-    assertTrue(plan.triggerMs >= 90_000)
+    // Never mid-song: the blend starts in the last third at the earliest, whatever its length.
+    assertTrue("trigger at ${plan.triggerMs}", plan.triggerMs >= 80_000)
+    assertTrue(plan.triggerMs + plan.overlapMs <= 119_700)
   }
 
   @Test
@@ -237,6 +277,50 @@ class AutomixPlannerTest {
     // The outgoing highs dulled in the second half, open again by the end.
     assertTrue(AutomixPlanner.mixAt(long, 0.7f).outLowPass > 0.3f)
     assertEquals(0f, AutomixPlanner.mixAt(long, 1f).outLowPass, 0.01f)
+  }
+
+  @Test
+  fun theBlendPullsTheLowsOutAtTheCueAndLeavesTheTailAsAir() {
+    val plan = AutomixPlanner.plan(track(), track(), 60_000, 5_000)!!
+    val cue = plan.bassSwapAt
+    // A DJ's hand-over: for half a beat either side of the cue the lows of both songs are pulled
+    // out, so the next song's drop lands with the bass to itself.
+    val atCue = AutomixPlanner.mixAt(plan, cue)
+    assertTrue("out ${atCue.outBassCut}, in ${atCue.inBassCut}", atCue.outBassCut > 0.5f)
+    assertTrue("out ${atCue.outBassCut}, in ${atCue.inBassCut}", atCue.inBassCut > 0.5f)
+    // Well before the cue the outgoing song's bass is whole.
+    assertEquals(0f, AutomixPlanner.mixAt(plan, cue - 0.15f).outBassCut, 0.01f)
+    // No echo on a blend: its repeats ring over the next song's first bars and read as out of time.
+    assertEquals(0f, AutomixPlanner.mixAt(plan, cue - 0.15f).outEcho, 0f)
+    // After the cue what is left of it is air, above the next song's body.
+    assertEquals(0f, AutomixPlanner.mixAt(plan, 0.3f).outHighPass, 0.01f)
+    assertTrue(AutomixPlanner.mixAt(plan, 0.85f).outHighPass > 0.1f)
+  }
+
+  @Test
+  fun aLongOutroGetsASixteenBarBlend() {
+    // A DJ rides a long outro out: 16 bars when they fit before the stream ends, on solid grids.
+    val out = track(durationMs = 240_000, mixOut = 200_250, lastSound = 238_000, confidence = 0.95f)
+    val plan = AutomixPlanner.plan(out, track(confidence = 0.95f), 60_000, 5_000)!!
+    assertEquals(Style.BEAT_MATCH, plan.style)
+    assertEquals(200_250L, plan.triggerMs)
+    assertEquals(32_000L, plan.overlapMs)
+    assertTrue(plan.reason, plan.reason.contains("64 beats"))
+    // The same pair on grids measured with less confidence keeps half of it: held against each
+    // other for the blend's whole length, two inexact tempos drift apart by the end.
+    val unsure = AutomixPlanner.plan(out.copy(confidence = 0.8f), track(confidence = 0.8f), 60_000, 5_000)!!
+    assertEquals(16_000L, unsure.overlapMs)
+    // A shorter song keeps a shorter blend: the same bars do not fit in it.
+    val short = track(durationMs = 80_000, mixOut = null, lastSound = 78_000, confidence = 0.95f)
+    val shorter = AutomixPlanner.plan(short, track(confidence = 0.95f), 10_000, 5_000)!!
+    assertTrue("${shorter.overlapMs} vs ${plan.overlapMs}", shorter.overlapMs < plan.overlapMs)
+    assertTrue("${shorter.overlapMs}", shorter.overlapMs >= 16_000)
+    // A beat too uncertain for a blend is not blended: no beat is claimed, a filtered fade is
+    // placed instead (and the echo out or the cut may win in choose()).
+    assertEquals(
+      Style.SMOOTH,
+      AutomixPlanner.plan(out.copy(confidence = 0.3f), track(confidence = 0.3f), 60_000, 5_000)!!.style,
+    )
   }
 
   @Test
@@ -307,8 +391,8 @@ class AutomixPlannerTest {
     val close = track(bpm = 125f).copy(keyPitchClass = 0, keyIsMinor = false) // C major
     // The next one only crossfades; the third beat-matches in a relative key.
     assertEquals(2, AutomixPlanner.pickBestNext(out, listOf(far, null, close, far)))
-    // The next one already beat-matches: the order is kept.
-    assertNull(AutomixPlanner.pickBestNext(out, listOf(track(bpm = 122f), close)))
+    // A relative key over a slightly closer tempo is a better mix: it is moved up.
+    assertEquals(1, AutomixPlanner.pickBestNext(out, listOf(track(bpm = 122f), close)))
     // Nothing better: kept.
     assertNull(AutomixPlanner.pickBestNext(out, listOf(far, null, far)))
   }
@@ -325,5 +409,59 @@ class AutomixPlannerTest {
     val p2 = AutomixPlanner.plan(track(), next, 60_000, 5_000)!!
     val takenOver = p2.incomingStartMs + p2.bassSwapAt * p2.overlapMs * p2.incomingSpeed
     assertTrue("its first line at 12 s, it takes over at $takenOver", takenOver <= 12_000 + 1)
+  }
+
+  /** A song whose shape the analysis found: intro, body, outro. */
+  private fun outgoingWithSections() =
+    track().copy(
+      sections =
+        listOf(
+          echo.music.iad1tya.playback.audio.SongStructure.Section(
+            0,
+            60_000,
+            echo.music.iad1tya.playback.audio.SongStructure.Kind.INTRO,
+            40,
+          ),
+          echo.music.iad1tya.playback.audio.SongStructure.Section(
+            60_000,
+            160_000,
+            echo.music.iad1tya.playback.audio.SongStructure.Kind.BODY,
+            90,
+          ),
+          echo.music.iad1tya.playback.audio.SongStructure.Section(
+            160_000,
+            195_000,
+            echo.music.iad1tya.playback.audio.SongStructure.Kind.OUTRO,
+            30,
+          ),
+        ),
+    )
+
+  @Test
+  fun aNextSongWithNoDropComesInAtItsIntrosEnd() {
+    // The analysis found no sections (a rap verse, a plain body) but it did find where the intro
+    // ends: that is the entry point. The outgoing song sings to its end, so the two are not laid
+    // over each other at all: a cut on the one, into the intro's end.
+    val out = outgoingWithSections().copy(bpm = 94f, lastVocalMs = 158_000)
+    val incoming = track(bpm = 65f, mixIn = 14_785, durationMs = 224_021)
+    val plan = AutomixPlanner.plan(out, incoming, 60_000, 5_000)!!
+    assertEquals(Style.CUT, plan.style)
+    assertEquals(14_785.0, plan.incomingStartMs.toDouble(), 2_000.0)
+    // A cut lays nothing over: at most a beat's fade, no voice over the other's.
+    assertTrue("${plan.overlapMs} ms", plan.overlapMs <= 1_000L)
+  }
+
+  @Test
+  fun aCutStartsANextSongWithNoDropAtItsIntrosEnd() {
+    val plan =
+      AutomixPlanner.plan(
+        outgoingWithSections(),
+        track(bpm = 120f, mixIn = 22_250, mixOut = null),
+        60_000,
+        5_000,
+        force = Style.CUT,
+      )!!
+    assertEquals(Style.CUT, plan.style)
+    assertEquals(22_250.0, plan.incomingStartMs.toDouble(), 2_000.0)
   }
 }
