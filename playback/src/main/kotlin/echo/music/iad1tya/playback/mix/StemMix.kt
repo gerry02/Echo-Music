@@ -603,3 +603,144 @@ object BeatAlign {
     return median
   }
 }
+
+/**
+ * Where the next song's beats fall against the outgoing ones in the blend, to the millisecond, the
+ * same on the bench and on the phone: Beat This! says which beat goes on which ([BeatAlign], its
+ * beats a few ms either way), then the kicks of both songs, cross-correlated at 1 ms within
+ * [FINE_MS] of it, give the last few milliseconds a flam is made of. The search is that narrow so it
+ * can never move to another beat or onto an off-beat bassline. Without the tracker (or when its
+ * beats disagree) the kicks alone, within [KICKS_ONLY_MS] of the grids.
+ */
+object MixAlign {
+  class Result(val lagMs: Double, val coarseMs: Double?, val fineMs: Double?) {
+    override fun toString(): String =
+      when {
+        coarseMs != null -> "%.1f ms late (beat tracker %.1f, kicks %s)".format(lagMs, coarseMs, fineMs?.let { "%+.1f".format(it) } ?: "unclear")
+        else -> "%.1f ms late (kicks only)".format(lagMs)
+      }
+  }
+
+  const val FINE_MS = 16.0
+  const val KICKS_ONLY_MS = 30.0
+  private const val HOP_MS = 1.0
+
+  fun lagMs(
+    tracker: echo.music.iad1tya.playback.audio.BeatTracker?,
+    out: echo.music.iad1tya.playback.audio.MonoPcm,
+    outStartMs: Double,
+    inc: echo.music.iad1tya.playback.audio.MonoPcm,
+    incStartMs: Double,
+    triggerMs: Double,
+    incomingStartMs: Double,
+    speed: Double,
+    overlapMs: Double,
+    beatMs: Double,
+  ): Result? {
+    val coarse =
+      tracker?.let {
+        runCatching { BeatAlign.lagMs(it, out, outStartMs, inc, incStartMs, triggerMs, incomingStartMs, speed, overlapMs, beatMs) }.getOrNull()
+      }
+    if (coarse != null) {
+      val fine = fineMs(out, outStartMs, triggerMs, inc, incStartMs, incomingStartMs + coarse * speed, speed, overlapMs, FINE_MS)
+      return Result(coarse + (fine ?: 0.0), coarse, fine)
+    }
+    val kicks = fineMs(out, outStartMs, triggerMs, inc, incStartMs, incomingStartMs, speed, overlapMs, KICKS_ONLY_MS) ?: return null
+    return Result(kicks, null, kicks)
+  }
+
+  /**
+   * How much later (ms) the next song's kicks land than the outgoing ones, within [withinMs]: both
+   * read on a 1 ms grid from where the blend starts in each ([outFromMs], [incFromMs], the next song
+   * at [speed]), over the whole blend; the correlation peak placed between steps. Null when there is
+   * no clear peak inside the range (no kicks, or the offset is bigger).
+   */
+  fun fineMs(
+    out: echo.music.iad1tya.playback.audio.MonoPcm,
+    outWindowMs: Double,
+    outFromMs: Double,
+    inc: echo.music.iad1tya.playback.audio.MonoPcm,
+    incWindowMs: Double,
+    incFromMs: Double,
+    speed: Double,
+    overlapMs: Double,
+    withinMs: Double,
+  ): Double? {
+    val hops = (overlapMs / HOP_MS).toInt()
+    if (hops < 4_000) return null
+    val a = kickOnsets(out, outWindowMs, outFromMs, 1.0, hops) ?: return null
+    val b = kickOnsets(inc, incWindowMs, incFromMs, speed, hops) ?: return null
+    val maxLag = (withinMs / HOP_MS).toInt()
+    val scores = DoubleArray(2 * maxLag + 1)
+    for (li in scores.indices) {
+      val lag = li - maxLag
+      var s = 0.0
+      for (k in maxOf(0, -lag) until minOf(hops, hops - lag)) s += a[k] * b[k + lag]
+      scores[li] = s
+    }
+    val bi = scores.indices.maxByOrNull { scores[it] } ?: return null
+    val mean = scores.average()
+    if (scores[bi] <= 1e-9 || scores[bi] < 1.15 * mean) return null
+    // At the edge of the range: the real offset lies outside it, and the edge is not it.
+    if (bi == 0 || bi == scores.size - 1) return null
+    val y0 = scores[bi - 1]
+    val y1 = scores[bi]
+    val y2 = scores[bi + 1]
+    val den = y0 - 2 * y1 + y2
+    val frac = if (den < 0) (0.5 * (y0 - y2) / den).coerceIn(-0.5, 0.5) else 0.0
+    return (bi - maxLag + frac) * HOP_MS
+  }
+
+  /**
+   * The kick's attacks on a 1 ms grid: the song under 150 Hz (two poles), its energy smoothed over
+   * ~3 ms, the rises of its log. The same filters on both songs delay both alike.
+   */
+  private fun kickOnsets(
+    pcm: echo.music.iad1tya.playback.audio.MonoPcm,
+    windowMs: Double,
+    fromMs: Double,
+    step: Double,
+    hops: Int,
+  ): DoubleArray? {
+    val rate = pcm.sampleRate
+    if (rate <= 0) return null
+    val x = pcm.samples
+    val first = ((fromMs - windowMs) / 1000.0 * rate).toInt()
+    val samplesPerHop = HOP_MS / 1000.0 * rate * step
+    val last = (first + hops * samplesPerHop).toInt() + 1
+    if (last <= 0 || first >= x.size) return null
+    val w = 2 * Math.PI * 150.0 / rate
+    val cw = kotlin.math.cos(w)
+    val alpha = kotlin.math.sin(w) / (2 * 0.7071067811865476)
+    val a0 = 1 + alpha
+    val b0 = (1 - cw) / 2 / a0
+    val b1 = (1 - cw) / a0
+    val a1 = -2 * cw / a0
+    val a2 = (1 - alpha) / a0
+    val smooth = 1 - kotlin.math.exp(-1.0 / (0.003 * rate))
+    val from = maxOf(0, first)
+    val to = minOf(x.size, last)
+    val env = FloatArray(to - from)
+    var z1 = 0.0
+    var z2 = 0.0
+    var e = 0.0
+    for (i in from until to) {
+      val v = x[i].toDouble()
+      val y = b0 * v + z1
+      z1 = b1 * v - a1 * y + z2
+      z2 = b0 * v - a2 * y
+      e += (y * y - e) * smooth
+      env[i - from] = e.toFloat()
+    }
+    val log = DoubleArray(hops) { k ->
+      val i = (first + k * samplesPerHop).toInt()
+      if (i < from || i >= to) Double.NaN else kotlin.math.ln(env[i - from] + 1e-10)
+    }
+    var valid = 0
+    val onsets =
+      DoubleArray(hops) { k ->
+        if (k == 0 || log[k].isNaN() || log[k - 1].isNaN()) 0.0 else maxOf(0.0, log[k] - log[k - 1]).also { valid++ }
+      }
+    return if (valid < hops / 2) null else onsets
+  }
+}

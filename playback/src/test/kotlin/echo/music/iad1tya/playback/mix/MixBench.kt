@@ -89,17 +89,18 @@ class MixBench {
       }
       val oFrom = (plan.triggerMs - 2_000).coerceAtLeast(0)
       val iFrom = (plan.incomingStartMs - 1_000).coerceAtLeast(0)
-      val lag =
-        BeatAlign.lagMs(
+      // The same windows and the same alignment as the phone (MusicService.runMix).
+      val r =
+        MixAlign.lagMs(
           beatThis,
           mono(a, oFrom, plan.triggerMs + plan.overlapMs + 1_000), oFrom.toDouble(),
-          mono(b, iFrom, plan.incomingStartMs + (plan.overlapMs * plan.incomingSpeed).toLong() + 1_000), iFrom.toDouble(),
+          mono(b, iFrom, plan.incomingStartMs + (plan.overlapMs * plan.incomingSpeed).toLong() + 2_000), iFrom.toDouble(),
           plan.triggerMs.toDouble(), plan.incomingStartMs.toDouble(), plan.incomingSpeed.toDouble(), plan.overlapMs.toDouble(),
           plan.overlapMs * plan.beatFraction.toDouble(),
         )
-      log("beats: the next song's fall ${lag?.let { "%.0f ms late".format(it) } ?: "(too few beats to tell)"}")
-      if (lag != null && kotlin.math.abs(lag) >= 5) {
-        plan = plan.copy(incomingStartMs = plan.incomingStartMs + (lag * plan.incomingSpeed).toLong())
+      log("beats: the next song's fall ${r ?: "(too few beats to tell)"}")
+      if (r != null && kotlin.math.abs(r.lagMs) >= 1.0) {
+        plan = plan.copy(incomingStartMs = (plan.incomingStartMs + kotlin.math.round(r.lagMs * plan.incomingSpeed).toLong()).coerceAtLeast(0L))
         log("beats: the next song starts at %.3f s instead".format(plan.incomingStartMs / 1000.0))
       }
     }
@@ -158,6 +159,12 @@ class MixBench {
       f += n
     }
     check(engine.handoverDue) { "the handover never came: ${engine.note}" }
+    // As the phone logs it after each blend: the beats' offset in what was really mixed.
+    engine.takeBlendCheck()?.let { (o, i, beat) ->
+      val ms = o.samples.size * 1000.0 / o.sampleRate
+      val c = MixAlign.lagMs(beatThis, o, 0.0, i, 0.0, 0.0, 0.0, 1.0, ms - 500.0, beat)
+      log("blend check (%.0f s): as mixed, the next song's beats fell %s".format(ms / 1000, c ?: "too few beats to tell"))
+    }
     log("the player moves to B at A %.2f s (the blend ended at %.2f s)".format(f / rate.toDouble(), (plan.triggerMs + plan.overlapMs) / 1000.0))
 
     // The player is moved to B (at the stretch's speed): 150 ms to get there, landing [shiftMs] off.

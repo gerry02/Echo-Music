@@ -904,8 +904,22 @@ object AutomixPlanner {
     val inPeriod = incoming.periodMs
     val inBar = 4 * inPeriod
     val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, inBar)
-    val drop = (incoming.dropMs ?: incoming.trustedMixInMs)?.toDouble() ?: return null
-    val dropAt = snapNearest(drop, incoming.headBars, inBar)
+    val drop = (incoming.dropMs ?: incoming.trustedMixInMs)?.toDouble()
+    var note = why
+    val dropAt =
+      if (drop != null) {
+        snapNearest(drop, incoming.headBars, inBar)
+      } else {
+        // No drop near the start (a techno intro of a minute and more): the next song from its first
+        // bar, its intro (beat, no voice) under the outgoing phrases, as a DJ lays a long intro in.
+        val intro = incoming.sections?.firstOrNull()?.takeIf { it.kind == SongStructure.Kind.INTRO } ?: return null
+        val voiceAt = (incoming.firstVocalMs ?: Long.MAX_VALUE).toDouble()
+        val room = minOf(intro.endMs.toDouble(), voiceAt) - inFirstBar
+        while (beats > 32 && beats * inPeriod > room) beats -= 32
+        if (beats * inPeriod > room) return null
+        note = "$why, the next song from its first bar"
+        inFirstBar + beats * inPeriod
+      }
     // As long as the next song's intro lasts: the blend is its build to the drop.
     while (beats > 32 && dropAt - beats * inPeriod < inFirstBar - inPeriod) beats -= 32
     if (beats * beat < minMs) return null
@@ -926,7 +940,7 @@ object AutomixPlanner {
       bassSwapAt = (beats - 4).toFloat() / beats,
       beatFraction = 1f / beats,
       filters = true,
-      reason = "beat match $beats beats $why",
+      reason = "beat match $beats beats $note",
       tailFill = if (fillMs >= 1_000) tailFill(speed) else 0f,
       tailFillMs = fillMs,
       easeMs = ease.toLong(),
@@ -1227,8 +1241,10 @@ object AutomixPlanner {
       outBassCut = swap,
       inBassCut = 1f - swap,
       outHighCut = 0.7f * smoothstep(ramp(p, lead, cue)),
-      outMidCut = 0.5f * smoothstep(ramp(p, cue - bar, cue)),
-      inMidCut = 0.5f * (1f - smoothstep(ramp(p, lead, cue))),
+      // Two voices are never heard at once: the next song's mids stay well down until the lead, the
+      // outgoing ones (its voice) go over the last two bars, not only the last one.
+      outMidCut = 0.6f * smoothstep(ramp(p, lead, cue)),
+      inMidCut = 0.8f * (1f - smoothstep(ramp(p, lead, cue))),
     )
   }
 

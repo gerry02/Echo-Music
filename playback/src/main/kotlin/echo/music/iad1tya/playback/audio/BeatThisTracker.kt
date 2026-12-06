@@ -109,14 +109,34 @@ class BeatThisTracker(melModel: ByteArray, beatModel: ByteArray) : BeatTracker, 
     }
     val out = ArrayList<Double>()
     var run = ArrayList<Int>()
+    fun close() {
+      // A lone peak is placed between frames, on the parabola through it and its neighbours: the
+      // frames are 20 ms apart, and two songs' beats each rounded to them were up to 20 ms apart in
+      // a blend — a flam on every kick.
+      out +=
+        if (run.size == 1) {
+          val i = run[0]
+          if (i in 1 until x.size - 1) {
+            val y0 = x[i - 1].toDouble()
+            val y1 = x[i].toDouble()
+            val y2 = x[i + 1].toDouble()
+            val den = y0 - 2 * y1 + y2
+            i + if (den < 0) (0.5 * (y0 - y2) / den).coerceIn(-0.5, 0.5) else 0.0
+          } else {
+            i.toDouble()
+          }
+        } else {
+          run.average()
+        }
+    }
     for (i in idx) {
       if (run.isNotEmpty() && i - run.last() > 1) {
-        out += run.average()
+        close()
         run = ArrayList()
       }
       run += i
     }
-    if (run.isNotEmpty()) out += run.average()
+    if (run.isNotEmpty()) close()
     return out
   }
 

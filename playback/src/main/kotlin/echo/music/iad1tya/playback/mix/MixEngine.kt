@@ -114,6 +114,70 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   /** The transition's loudness corrections, per [StemLoudness.STEP] frames from the trigger. */
   private var loudness: FloatArray? = null
 
+  // What the blend really mixed, both songs before their EQ, mono at [CHECK_RATE]: checked after the
+  // blend for how far apart the beats were as heard (the grids, the decoders and the alignment all
+  // come before; this is the one measure of the result).
+  private var checkOut = FloatArray(0)
+  private var checkIn = FloatArray(0)
+  private var checkLen = 0
+  private var checkAccOut = 0f
+  private var checkAccIn = 0f
+  private var checkAccN = 0
+  private var checkBeatMs = 0.0
+
+  /**
+   * The blend as it was mixed: the outgoing and the next song (mono, [CHECK_RATE]) from the trigger
+   * on, and the beat in ms. Taken once; null when no blend was recorded.
+   */
+  fun takeBlendCheck(): Triple<echo.music.iad1tya.playback.audio.MonoPcm, echo.music.iad1tya.playback.audio.MonoPcm, Double>? {
+    if (checkLen < CHECK_RATE * 4) return null
+    val r =
+      Triple(
+        echo.music.iad1tya.playback.audio.MonoPcm(checkOut.copyOf(checkLen), CHECK_RATE),
+        echo.music.iad1tya.playback.audio.MonoPcm(checkIn.copyOf(checkLen), CHECK_RATE),
+        checkBeatMs,
+      )
+    checkLen = 0
+    checkOut = FloatArray(0)
+    checkIn = FloatArray(0)
+    return r
+  }
+
+  private fun recordCheck(a: FloatArray, aOff: Int, b: FloatArray, frames: Int) {
+    val step = rate / CHECK_RATE
+    if (step < 1) return
+    if (checkOut.isEmpty()) {
+      val cap = (blendFrames / step + 16).toInt().coerceAtMost(CHECK_RATE * 60)
+      checkOut = FloatArray(cap)
+      checkIn = FloatArray(cap)
+      checkLen = 0
+      checkAccN = 0
+      checkAccOut = 0f
+      checkAccIn = 0f
+      checkBeatMs = (plan?.let { it.overlapMs * it.beatFraction.toDouble() } ?: 0.0)
+    }
+    for (i in 0 until frames) {
+      var va = 0f
+      var vb = 0f
+      for (c in 0 until channels) {
+        va += a[aOff + i * channels + c]
+        vb += b.getOrElse(i * channels + c) { 0f }
+      }
+      checkAccOut += va
+      checkAccIn += vb
+      if (++checkAccN == step) {
+        if (checkLen < checkOut.size) {
+          checkOut[checkLen] = checkAccOut / (step * channels)
+          checkIn[checkLen] = checkAccIn / (step * channels)
+          checkLen++
+        }
+        checkAccN = 0
+        checkAccOut = 0f
+        checkAccIn = 0f
+      }
+    }
+  }
+
   /** The next song's frame by which its vocals are in: the handover waits for it. */
   private var revealUntil = Long.MIN_VALUE
 
@@ -225,6 +289,10 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     }
     stripB = ChannelStrip(rate, channels)
     state = State.WAITING
+    // A new blend records its own check (one not taken from before is dropped).
+    checkOut = FloatArray(0)
+    checkIn = FloatArray(0)
+    checkLen = 0
     note = "armed: mix at frame $triggerFrame, next from frame ${inc.startFrame}, speed ${plan.incomingSpeed}"
   }
 
@@ -510,8 +578,10 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
           stripA.lowPass = 0f
         }
         if (stripA.gain > AUDIBLE && stripB.gain > AUDIBLE) bothAudibleFrames += n
-        stripA.processAdd(src, o, result, f * channels, n)
         val b = inc.take(n, channels)
+        // Before the strips: they may filter in place.
+        if (state == State.BLENDING) recordCheck(src, o, b, n)
+        stripA.processAdd(src, o, result, f * channels, n)
         stripB.processAdd(b, 0, result, f * channels, n)
       }
       f += n
@@ -941,6 +1011,8 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
 
   companion object {
     private const val SUB_BLOCK = 64
+    /** The blend check's rate (see [takeBlendCheck]): enough for the kicks and for Beat This!. */
+    const val CHECK_RATE = 16_000
     private const val PULL_FRAMES = 2048
     private const val HISTORY_FRAMES = 6 * 48_000L
     private const val RING_FRAMES = 8192
