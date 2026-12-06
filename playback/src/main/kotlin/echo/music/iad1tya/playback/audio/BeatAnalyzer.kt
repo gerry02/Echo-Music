@@ -24,8 +24,19 @@ import timber.log.Timber
  */
 object BeatAnalyzer {
 
-  /** Bumped when the analysis changes so stored rows are redone once. */
-  const val VERSION = 8
+  /**
+   * Bumped when the analysis changes so stored rows are redone once. 9: a grid measured on a
+   * downloaded file (8) sits on another master than the YouTube encode the mix plays, so those
+   * rows are measured again on the stream the mix uses.
+   */
+  const val VERSION = 9
+
+  /**
+   * The version of a grid found by Beat This! — the analysis the PC bench mixes on. A grid from the
+   * onset statistics (the model off) keeps [VERSION], so when the model comes back those songs are
+   * measured once more with it instead of the mix working on a lesser grid.
+   */
+  const val TRACKED_VERSION = VERSION + 1
 
   data class Result(
     val bpm: Float,
@@ -59,6 +70,9 @@ object BeatAnalyzer {
     val lastVocalMs: Long? = null,
     /** The whole song's sections, encoded ([SongStructure.encode]), when all of it was read. */
     val sections: String? = null,
+    /** Whether Beat This! found this grid (else onset statistics did): the two are not the same
+     *  analysis, and the mix wants the model's when the model is there. */
+    val tracked: Boolean = false,
   )
 
   /** Decoded parts of a song, positions in ms from its start. */
@@ -144,6 +158,12 @@ object BeatAnalyzer {
     mediaId: String,
     tempDir: java.io.File,
     shouldCancel: () -> Boolean = { false },
+    /**
+     * How much of the stream to read: the network cap by default (a whole song on a pacing host
+     * earned 429s), the whole file for a downloaded one: a 6-minute 24-bit FLAC is ~100 MB and
+     * cutting it at 12 MB left no end, no last voice and no sections.
+     */
+    maxBytes: Long = MAX_FETCH_BYTES,
   ): CachedAnalysis? {
     val tempFile = java.io.File(tempDir, "beat_${mediaId.hashCode()}.tmp")
     try {
@@ -154,7 +174,7 @@ object BeatAnalyzer {
         source.open(DataSpec.Builder().setUri(Uri.parse(mediaId)).setKey(mediaId).build())
         java.io.FileOutputStream(tempFile).use { out ->
           val buf = ByteArray(64 * 1024)
-          while (copied < MAX_FETCH_BYTES) {
+          while (copied < maxBytes) {
             if (shouldCancel()) {
               Timber.tag(TAG).d("Stream fetch for %s cancelled at %d bytes", mediaId, copied)
               return null
@@ -171,6 +191,12 @@ object BeatAnalyzer {
       } catch (e: Exception) {
         Timber.tag(TAG)
           .d("Stream fetch for %s stopped at %d bytes (%s)", mediaId, copied, e.message)
+        // Release builds do not show Timber: without this, a song that is never analyzed says
+        // nothing about why (a refused URL, a resolution that found no stream, a dropped network).
+        android.util.Log.i(
+          "Automix",
+          "analysis fetch for $mediaId stopped at $copied bytes: ${e.javaClass.simpleName}: ${e.message}",
+        )
       } finally {
         try {
           source.close()
@@ -300,10 +326,14 @@ object BeatAnalyzer {
               if (!extractor.advance() || shouldCancel()) break
             }
           }
-          if (extractor.sampleTime < 0) {
+          if (extractor.sampleTime < 0 && startUs > 0) {
             notes += "no data at ${startUs / 1000} ms"
             return null
           }
+          // A YouTube WebM (no seek index) reports no sample time right after a seek, even to its
+          // own start: the data there is the first 20 s all the same, and reading it was what
+          // measured the head grid and the song's sections. Failing here left songs the phone
+          // could not section (entry points fell back to 0 s) and with no head anchor.
           val actualStartMs = max(0L, extractor.sampleTime) / 1000
           decodeMono(extractor, format, lengthUs, shouldCancel)?.let { it to actualStartMs }
         } catch (e: Exception) {
@@ -351,7 +381,9 @@ object BeatAnalyzer {
       val sections =
         runCatching {
             extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-            if (extractor.sampleTime !in 0..1_000_000L) return@runCatching null
+            // As in window(): a WebM without a seek index reports no time at its own start. The
+            // file begins there, so read it; a file that really cannot be read gives no features.
+            if (extractor.sampleTime > 1_000_000L) return@runCatching null
             var features: SongStructure.Features? = null
             val ok =
               decodeEach(extractor, format, shouldCancel) { mono, rate ->
@@ -385,7 +417,7 @@ object BeatAnalyzer {
           Timber.tag(TAG).w(e, "Beat tracker failed, onset statistics instead")
           null
         }
-      if (grid != null) return finish(windows, grid)
+      if (grid != null) return finish(windows, grid, tracked = true)
     }
     val midSpectrum = windows.middle?.let { BeatDsp.spectrum(it) }
 
@@ -566,7 +598,7 @@ object BeatAnalyzer {
   )
 
   /** Mix points, silences and the result, from a beat grid. */
-  private fun finish(windows: Windows, g: Grid): Result? {
+  private fun finish(windows: Windows, g: Grid, tracked: Boolean = false): Result? {
     val periodMs = g.periodMs
     val confidence = g.confidence
     val midBeatMs = g.midBeatMs
@@ -642,6 +674,7 @@ object BeatAnalyzer {
       phaseNote = listOf(phaseNote, windows.note).filter { it.isNotBlank() }.joinToString("; "),
       firstVocalMs = firstVocal,
       lastVocalMs = lastVocal,
+      tracked = tracked,
     )
   }
 

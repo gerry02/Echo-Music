@@ -42,6 +42,18 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
   @Volatile private var outgoingStream = -1
   @Volatile private var handoverExpected = false
 
+  /**
+   * How far ahead of the engine the player's next song is seeked at a hand-over. That seek has to
+   * land the player's first buffer of the next song after the engine's own decode, or the blend
+   * runs out of audio while the player gets there (heard as a lag right at the hand-over). How
+   * long that takes on the phone is not a constant: it includes the player's seek, the new
+   * stream's resolution and its decoder, so it is measured at every hand-over.
+   */
+  @Volatile var handoverLeadMs = DEFAULT_HANDOVER_LEAD_MS
+    private set
+  /** When the hand-over seek was asked for; 0 once its audio has arrived. */
+  private var handoverAskedAt = 0L
+
   /** Something worth logging happened (the engine's notes, a fallback). */
   var onEvent: ((String) -> Unit)? = null
 
@@ -87,6 +99,24 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
   /** The next seek is the handover: keep the output going through its flush. */
   fun expectHandover() {
     handoverExpected = true
+    handoverAskedAt = android.os.SystemClock.elapsedRealtime()
+  }
+
+  /**
+   * The player's audio of the next song arrived: how long the seek took, which is how far ahead
+   * the next one must land. Smoothed over the last few hand-overs, with a margin so the player is
+   * ahead of the engine and never behind it.
+   */
+  private fun noteHandoverArrival() {
+    val askedAt = handoverAskedAt
+    if (askedAt == 0L) return
+    handoverAskedAt = 0L
+    val tookMs = (android.os.SystemClock.elapsedRealtime() - askedAt).coerceAtLeast(0L)
+    val wanted =
+      (tookMs + HANDOVER_LEAD_MARGIN_MS).coerceIn(MIN_HANDOVER_LEAD_MS, MAX_HANDOVER_LEAD_MS)
+    // Toward [wanted] over the last few hand-overs, so one slow seek does not overshoot for good.
+    handoverLeadMs = (handoverLeadMs * 3 + wanted) / 4
+    onEvent?.invoke("handover: the player's audio arrived after $tookMs ms, the next seek leads by $handoverLeadMs ms")
   }
 
   override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
@@ -110,6 +140,11 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
       inChannels = inputFormat.channelCount
       inEncoding = inputFormat.pcmEncoding
       resampler = null
+      // Which PCM the decoder really hands over (a 24-bit FLAC read as 32-bit, or the reverse,
+      // would sound like noise during a mix only: off a mix the song bypasses this sink).
+      onEvent?.invoke(
+        "mix sink: ${inputFormat.sampleMimeType} ${inRate} Hz ${inChannels} ch pcm ${inEncoding}",
+      )
     }
     if (!isMixFormat) {
       super.configure(MIX_FORMAT, 0, null)
@@ -196,6 +231,7 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
           // the switch stand for frames of the engine's own decode of it.
           streamId == outgoingStream -> engine.processOutgoing(resampled, n, songFrame)
           state == MixEngine.State.SWITCHING || state == MixEngine.State.MIXING -> {
+            if (handoverAskedAt != 0L) noteHandoverArrival()
             if (inHandover) endFiller("the player's audio arrived")
             // Ours then the player's, from the next song's sample [nextSongUs] on, continuously.
             if (state == MixEngine.State.SWITCHING) playerUs = nextSongUs?.let { it + streamOffsetUs }
@@ -204,7 +240,11 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
             out
           }
           else -> {
-            // The outgoing song ended before the handover: the next one plays from where it is.
+            // The player's own audio arrived: the hand-over is done, whatever the engine was doing
+            // (it may have played the whole blend by itself). The filler is closed here, not left to
+            // run out — timing out was heard as a glitch and a lag at the very end of the blend.
+            if (handoverAskedAt != 0L) noteHandoverArrival()
+            if (inHandover) endFiller("the player's audio arrived")
             onEvent?.invoke("mix dropped: another stream (${streamId} vs ${outgoingStream}) before the handover, state $state (${engine.note})")
             engine.reset()
             resampled
@@ -262,9 +302,16 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
     super.setPlaybackParameters(playbackParameters)
   }
 
+  /** Whether the player is being moved to the next song: the output must sound through it. */
+  private fun handoverUnderWay(): Boolean =
+    isMixFormat &&
+      (inHandover ||
+        handoverExpected ||
+        synchronized(engine) { engine.state == MixEngine.State.SWITCHING })
+
   override fun pause() {
     // The handover's seek stops the renderer for a moment (even before its flush): keep sounding.
-    if (isMixFormat && (inHandover || handoverExpected)) return
+    if (handoverUnderWay()) return
     super.pause()
   }
 
@@ -343,15 +390,38 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
    * Queues [x] (48 kHz stereo float) for the output; [playerUs] is its first frame's player time,
    * [nextSongUs] its time in the next song when it is the next song's audio.
    */
+  /**
+   * Queues [x] (48 kHz stereo float) for the output; [playerUs] is its first frame's player time,
+   * [nextSongUs] its time in the next song when it is the next song's audio.
+   */
   private fun writeOut(x: FloatArray, playerUs: Long?, nextSongUs: Long? = null) {
     val frames = x.size / 2
     val buf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
-    for (v in x) buf.putShort((v.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+    for (v in x) buf.putShort(toPcm16(v))
     buf.flip()
     synchronized(segments) { segments.addLast(longArrayOf(outputUs, playerUs ?: UNKNOWN, nextSongUs ?: UNKNOWN, epoch)) }
     pendingOut = buf
     pendingPtsUs = outputUs
     outputUs += frames * 1_000_000L / MIX_RATE
+  }
+
+  /**
+   * Two mastered songs laid over each other sum to ~1.8 of full scale, and the output is signed
+   * 16-bit: clamping the sum there saturated every transition ("distorto e glitchato, come
+   * saturato, poi normale a fine mix" — the bench keeps its render in float, so it never heard
+   * this). Quiet audio passes untouched; above the knee the peak is bent smoothly toward 1.0.
+   */
+  private fun toPcm16(v: Float): Short {
+    val a = abs(v)
+    val y =
+      if (a <= LIMIT_KNEE) {
+        v
+      } else {
+        val over = (a - LIMIT_KNEE) / (1f - LIMIT_KNEE)
+        val bent = LIMIT_KNEE + (1f - LIMIT_KNEE) * kotlin.math.tanh(over)
+        if (v < 0f) -bent else bent
+      }
+    return (y.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
   }
 
   private fun startFiller() {
@@ -431,6 +501,15 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
   companion object {
     const val MIX_RATE = 48_000
     private const val UNKNOWN = Long.MIN_VALUE
+    /** The lead the first hand-over of a session uses, before one is measured. */
+    private const val DEFAULT_HANDOVER_LEAD_MS = 150L
+    private const val MIN_HANDOVER_LEAD_MS = 150L
+    /** A player taking seconds to get to the next song: the blend cannot wait longer than this. */
+    private const val MAX_HANDOVER_LEAD_MS = 2_000L
+    /** How far ahead of the measured arrival the player is kept, so it is never behind. */
+    private const val HANDOVER_LEAD_MARGIN_MS = 80L
+    /** Below this a mixed sample passes untouched; above it the soft limiter bends it. */
+    private const val LIMIT_KNEE = 0.85f
     private const val FILL_AHEAD_US = 150_000L
     private const val MAX_FILL_MS = 3_000L
     /** No song is a day long: a position past this means the stream offset is missing. */

@@ -23,8 +23,17 @@ object MixDisplay {
     listeners.forEach { it() }
   }
 
+  /**
+   * Clears only when [item] is the one still shown: a mix that ends while another one has already
+   * put its own song on screen must not take that show away.
+   */
+  fun clearIfShowing(item: MediaItem) {
+    if (this.item?.mediaId != item.mediaId) return
+    clear()
+  }
+
   fun clear() {
-    if (item == null) return
+    if (item == null && position == null) return
     item = null
     position = null
     listeners.forEach { it() }

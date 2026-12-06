@@ -577,6 +577,7 @@ fun BottomSheetPlayer(
 
   val automixDebugOverlay: @Composable () -> Unit = {
     if (automixDebugOverlayEnabled) {
+      val analysis by playerConnection.analysisProgress.collectAsState()
       automixDebug?.let { dbg ->
         val mono =
           MaterialTheme.typography.labelSmall.copy(
@@ -627,6 +628,14 @@ fun BottomSheetPlayer(
                 (dbg.incomingStartMs?.let { "  from ${makeTimeString(it)}" } ?: "") +
                 (dbg.tempoRatio?.let { "  ×%.3f".format(it) } ?: "") +
                 (dbg.phaseErrorMs?.let { "  phase ${it}ms" } ?: ""),
+              style = mono,
+              color = Color.White.copy(alpha = 0.85f),
+            )
+          }
+          if (analysis.total > 0) {
+            Text(
+              "analysis ${analysis.ready}/${analysis.total}" +
+                if (analysis.complete) " (ready)" else "",
               style = mono,
               color = Color.White.copy(alpha = 0.85f),
             )
@@ -1105,30 +1114,22 @@ fun BottomSheetPlayer(
     }
   }
 
-  LaunchedEffect(isPlaying, isCasting, isLanRemote) {
-    if (!isCasting && !isLanRemote && isPlaying) {
-      while (isActive) {
-        delay(200)
-        if (sliderPosition == null) {
-          position = playerConnection.displayPosition
-          duration =
-            echo.music.iad1tya.playback.PlaybackCutoffGuard.computeEffectiveDuration(
-              mediaMetadata?.duration,
-              playerConnection.displayDuration,
-            )
-        }
+  // The bar follows the song being played: position and length are re-read together whenever the
+  // player's state or song changes, and twice a second while it plays. Before, the length was only
+  // refreshed while playing, so a new song kept the previous one's until the next state change.
+  LaunchedEffect(isPlaying, playbackState, mediaMetadata?.id, isCasting, isLanRemote) {
+    if (isCasting || isLanRemote) return@LaunchedEffect
+    while (isActive) {
+      if (sliderPosition == null) {
+        position = playerConnection.displayPosition
+        duration =
+          echo.music.iad1tya.playback.PlaybackCutoffGuard.computeDisplayDuration(
+            mediaMetadata?.duration,
+            playerConnection.displayDuration,
+          )
       }
-    }
-  }
-
-  LaunchedEffect(playbackState, mediaMetadata?.id, isLanRemote) {
-    if (!isCasting && !isLanRemote) {
-      position = playerConnection.displayPosition
-      duration =
-        echo.music.iad1tya.playback.PlaybackCutoffGuard.computeEffectiveDuration(
-          mediaMetadata?.duration,
-          playerConnection.displayDuration,
-        )
+      if (!isPlaying) break // one refresh while paused, then wait for the next change
+      delay(200)
     }
   }
 

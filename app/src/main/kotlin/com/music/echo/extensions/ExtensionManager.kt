@@ -98,6 +98,26 @@ class ExtensionManager @Inject constructor(
     private val ADDONS_KEY = stringPreferencesKey("extensions_addons_list")
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** When the host last answered 429/503, "too many requests right now". */
+    @Volatile
+    private var lastRateLimitAtMs = 0L
+
+    /**
+     * True while the add-on host is still pacing requests. A lookup while it is would only extend
+     * the pacing window, and the song can play from YouTube at once instead.
+     */
+    fun isPacing(now: Long = System.currentTimeMillis()): Boolean =
+        lastRateLimitAtMs != 0L && now - lastRateLimitAtMs < RATE_LIMIT_COOLDOWN_MS
+
+    /** The host answered 429/503: recorded once, so the caller can skip it for a while. */
+    @androidx.annotation.VisibleForTesting
+    internal fun noteRateLimit(code: Int, now: Long = System.currentTimeMillis()) {
+        lastRateLimitAtMs = now
+        android.util.Log.i("ExtensionManager", "Add-on host is pacing requests (HTTP $code)")
+    }
+
+    private fun isPacingStatus(code: Int): Boolean = code == 429 || code == 503
+
     fun sanitizeUrl(url: String): String {
         var u = url.trim()
         if (!u.startsWith("http://") && !u.startsWith("https://")) {
@@ -423,6 +443,9 @@ class ExtensionManager @Inject constructor(
                             duration = it.duration
                         )
                     })
+                } else if (isPacingStatus(response.code)) {
+                    noteRateLimit(response.code)
+                    break
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -450,6 +473,7 @@ class ExtensionManager @Inject constructor(
                 val streamRes: AddonStreamResponse = json.decodeFromString(body)
                 return@withContext streamRes.url
             }
+            if (isPacingStatus(response.code)) noteRateLimit(response.code)
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -500,6 +524,12 @@ class ExtensionManager @Inject constructor(
         videoId: String,
         preferredAddonId: String? = null,
     ): AddonStreamResponse? = withContext(Dispatchers.IO) {
+        // The host is still pacing us: a new burst now would only extend it. The song plays from
+        // YouTube at once instead (the caller sees null and falls back).
+        if (isPacing()) {
+            android.util.Log.i("ExtensionManager", "Add-on lookup for $videoId skipped: host pacing")
+            return@withContext null
+        }
         val addons = getAddons().filter { it.enabled }
         val preferredAddon = addons.firstOrNull { it.id == preferredAddonId }
         val selectedAddons = if (preferredAddon == null) addons else listOf(preferredAddon)
@@ -565,8 +595,12 @@ class ExtensionManager @Inject constructor(
             }
 
             for (searchBase in searchBases) {
+                if (isPacing()) return@withContext null
                 var match: AddonTrack? = null
                 for ((query, wantTitle, wantArtist) in candidates) {
+                    // A 429 seen on an earlier request ends the burst: every further request would
+                    // be answered the same way and only keep the host pacing.
+                    if (isPacing()) return@withContext null
                     android.util.Log.d("ExtensionManager", "Searching add-on $searchBase for $query")
                     val searchUrl = "${searchBase.removeSuffix("/")}/search?q=${encodeQuery(query)}"
                     val searchResponse = try {
@@ -585,6 +619,7 @@ class ExtensionManager @Inject constructor(
                             val body = response.body?.string()
                             if (!response.isSuccessful || body.isNullOrEmpty()) {
                                 android.util.Log.e("ExtensionManager", "Search failed: ${response.code} from $searchBase")
+                                if (isPacingStatus(response.code)) noteRateLimit(response.code)
                                 null
                             } else {
                                 selectBestMatch(
@@ -617,6 +652,8 @@ class ExtensionManager @Inject constructor(
                     "${searchBase.removeSuffix("/")}/stream/${Uri.encode(matchedTrack.id)}?quality=LOSSLESS"
                 val streamData = fetchStream(streamUrlReq)
                 if (streamData != null) return@withContext streamData
+                // A paced /stream is not "not found": no other base or query will do better now.
+                if (isPacing()) return@withContext null
             }
         }
         null
@@ -630,6 +667,7 @@ class ExtensionManager @Inject constructor(
                     json.decodeFromString<AddonStreamResponse>(body)
                 } else {
                     android.util.Log.e("ExtensionManager", "Stream request failed: ${response.code} ${response.message}")
+                    if (isPacingStatus(response.code)) noteRateLimit(response.code)
                     null
                 }
             }
@@ -677,6 +715,8 @@ class ExtensionManager @Inject constructor(
     }
 
     private companion object {
+        /** How long the add-on host is left alone after it answered 429/503. */
+        const val RATE_LIMIT_COOLDOWN_MS = 2 * 60_000L
         /** Isolated BitChord source prefixes tried when the configured one fails. */
         val BASE_ALTERNATIVES = listOf("", "/c", "/a")
         val SOURCE_PREFIXES = setOf("a", "b", "c")

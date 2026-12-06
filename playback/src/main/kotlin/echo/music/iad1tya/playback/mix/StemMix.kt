@@ -1,5 +1,6 @@
 package echo.music.iad1tya.playback.mix
 
+import echo.music.iad1tya.playback.audio.MonoPcm
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.log10
@@ -476,6 +477,85 @@ object KickAlign {
 }
 
 /**
+ * The fine alignment without a beat tracker (Beat This! may be off, or have been turned off after a
+ * crash): the kicks of both songs, cross-correlated over a window narrow enough that only the small
+ * offset the beat grids leave behind can be found — never a whole beat, and never an off-beat
+ * bassline, which is what a wide kick-band match locks onto.
+ */
+object MonoKickAlign {
+  /**
+   * [out] and [inc] are windows of the two songs decoded from [outWindowMs] and [incWindowMs]; the
+   * blend starts at [outFromMs] in the outgoing song's time and at [incFromMs] in the next one's.
+   * Both are read on the same 5 ms grid from there, the next song at [speed].
+   */
+  fun lagMs(
+    out: MonoPcm,
+    outWindowMs: Double,
+    outFromMs: Double,
+    inc: MonoPcm,
+    incWindowMs: Double,
+    incFromMs: Double,
+    speed: Double,
+    overlapMs: Double,
+    withinMs: Double = 60.0,
+  ): Double? {
+    val hopMs = 5.0
+    val hops = (overlapMs / hopMs).toInt()
+    if (hops < 200) return null
+    // The kick and the bass under ~120 Hz: the hi-hats either side of the beat would pull it off.
+    fun onsets(pcm: MonoPcm, windowMs: Double, fromMs: Double, step: Double): DoubleArray? {
+      val rate = pcm.sampleRate
+      if (rate <= 0) return null
+      val alpha = 1 - kotlin.math.exp(-2 * Math.PI * 120.0 / rate)
+      val perHop = (hopMs / 1000.0 * rate).toInt().coerceAtLeast(1)
+      val offset = (fromMs - windowMs) / 1000.0 * rate
+      val e = DoubleArray(hops)
+      var lp = 0.0
+      for (k in 0 until hops) {
+        val base = (offset + k * hopMs * step / 1000.0 * rate).toInt()
+        var s = 0.0
+        for (j in 0 until perHop) {
+          val i = base + j
+          if (i < 0 || i >= pcm.samples.size) continue
+          lp += (pcm.samples[i] - lp) * alpha
+          s += lp * lp
+        }
+        e[k] = kotlin.math.ln(s + 1e-9)
+      }
+      return DoubleArray(hops) { if (it == 0) 0.0 else maxOf(0.0, e[it] - e[it - 1]) }
+    }
+    val a = onsets(out, outWindowMs, outFromMs, 1.0) ?: return null
+    val b = onsets(inc, incWindowMs, incFromMs, speed) ?: return null
+    val maxLag = (withinMs / hopMs).toInt().coerceAtLeast(1)
+    // In 4 s pieces: the lag of each piece where the kicks clearly meet at one lag; the median.
+    val seg = 800
+    val lags = ArrayList<Int>()
+    var from = maxLag
+    while (from + seg + maxLag <= hops) {
+      var best = 0
+      var bestScore = 0.0
+      var total = 0.0
+      for (lag in -maxLag..maxLag) {
+        var sc = 0.0
+        for (k in from until from + seg) sc += a[k] * b[k + lag]
+        total += sc
+        if (sc > bestScore) {
+          bestScore = sc
+          best = lag
+        }
+      }
+      val mean = total / (2 * maxLag + 1)
+      if (bestScore > 1e-6 && bestScore >= 1.3 * mean) lags += best
+      from += seg / 2
+    }
+    if (lags.size < 2) return null
+    lags.sort()
+    // A lag of `l` hops is how much later the next song's kicks land: positive means late.
+    return lags[lags.size / 2] * hopMs
+  }
+}
+
+/**
  * The next song lined up on the outgoing one by their beats as Beat This! hears them right where
  * the blend is (the beat grids are measured elsewhere in each song and drift by tens of ms over a
  * minute; a kick-band match can lock on an off-beat bassline): for each of the next song's beats in
@@ -514,6 +594,12 @@ object BeatAlign {
     }
     if (diffs.size < 8) return null
     diffs.sort()
-    return diffs[diffs.size / 2]
+    val median = diffs[diffs.size / 2]
+    // The pairs must agree with each other: beats lined up one way, not half of them on the beat and
+    // half on the next one (a grid a fraction of a beat out). Such a "median" is a wrong number, and
+    // applied it lands the blend further off than the planner had it.
+    val near = diffs.count { kotlin.math.abs(it - median) <= beatMs / 8 }
+    if (near < diffs.size * 0.6) return null
+    return median
   }
 }
