@@ -27,9 +27,11 @@ object BeatAnalyzer {
   /**
    * Bumped when the analysis changes so stored rows are redone once. 9: a grid measured on a
    * downloaded file (8) sits on another master than the YouTube encode the mix plays, so those
-   * rows are measured again on the stream the mix uses.
+   * rows are measured again on the stream the mix uses. 10: the confidence leaves out a window
+   * with no beat to speak of (a techno breakdown in the middle of the song pulled solid grids under
+   * the blend threshold).
    */
-  const val VERSION = 9
+  const val VERSION = 10
 
   /**
    * The version of a grid found by Beat This! — the analysis the PC bench mixes on. A grid from the
@@ -754,7 +756,18 @@ object BeatAnalyzer {
       }
     }
     val spread = fits.maxOf { it.period } / fits.minOf { it.period } - 1
-    var confidence = fits.map { it.onGrid }.average()
+    // How sure the grid is, from the windows that have a beat: a window holding a breakdown (few
+    // beats for its length, the tracker groping) says nothing about the grid, yet averaged in it
+    // pulled a techno track with a steady kick under the blend threshold. Weighted by beats.
+    fun lengthMs(w: Win): Double =
+      when (w.name) {
+        "mid" -> windows.middle?.durationMs
+        "head" -> windows.head?.durationMs
+        else -> windows.tail?.durationMs
+      }?.toDouble() ?: 0.0
+    val beating = fits.filter { f -> lengthMs(f.win) <= 0 || f.win.beats.size >= 0.6 * lengthMs(f.win) / period }
+    val counted = beating.ifEmpty { fits }
+    var confidence = counted.sumOf { it.onGrid * it.win.beats.size } / counted.sumOf { it.win.beats.size }
     // The tempo moves (live playing, rubato): a fixed grid does not hold across the song.
     if (spread > 0.02) confidence *= 0.5
 

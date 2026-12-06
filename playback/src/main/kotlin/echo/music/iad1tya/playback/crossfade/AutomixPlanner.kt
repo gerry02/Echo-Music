@@ -340,20 +340,15 @@ object AutomixPlanner {
     }
     // A clean cut on the one: for a next song that starts hot, or two keys that clash (a blend of
     // them is worse than a cut — the bench's cuts sounded right). Never inside a running phrase.
-    if (keys == false || incoming.startsHot) {
-      add(
-        cut(out, incoming, earliest),
-        if (incoming.startsHot) 2.1f else 2.0f,
-        if (incoming.startsHot) "the next song starts hot" else "keys apart",
-      )
-    }
+    // Cuts on the one were heard as abrupt ("transizioni secche in 2 secondi"): only on request.
     // A verse running to the end of the outgoing song (rap, a song that sings over its outro): no
     // overlap is better than two voices at once, and that is what a blend gives — the outgoing's
     // last line under the incoming's first. It is cut on the one, at the end of the last phrase.
     val outVoiceToTheEnd =
       out.lastVocalMs?.let { it >= (out.lastPowerEndMs ?: out.durationMs) - 12_000 } == true
-    if (outVoiceToTheEnd) {
-      add(cut(out, incoming, earliest), 2.8f, "a verse to the end: cut on the one")
+    // A verse to the end: the long echo out leaves on the phrase's last beat (see below), not a cut.
+    if (outVoiceToTheEnd && closeTempo) {
+      add(echoOut(out, incoming, ratio, earliest, tailRoomMs), 2.8f, "a verse to the end: echo out on the phrase")
     }
     if (force == Style.CUT) add(
       cut(out, incoming, earliest),
@@ -375,7 +370,7 @@ object AutomixPlanner {
       // and lets the echo ring over the next song's one, which needs no common tempo at all.
       add(echoOut(out, incoming, 1f, earliest, tailRoomMs), if (voiceToTheEnd) 2.4f else 2.1f, if (voiceToTheEnd) "tempos apart, a voice to the end" else "tempos apart")
       // With a verse to the end, a cut says it better than an echo that repeats the verse.
-      if (outVoiceToTheEnd) add(cut(out, incoming, earliest), 2.6f, "a verse to the end, tempos apart: cut on the one")
+      // (A verse to the end, tempos apart: the echo out above, its score raised by the voice.)
       // With no phrase to leave on, a short filtered swap (see smooth: its length follows the gap).
       add(smooth(out, incoming, earliest, fadeMs, true, tailRoomMs), 1.8f, "tempos apart")
     } else if (force == Style.ECHO_OUT) {
@@ -435,6 +430,9 @@ object AutomixPlanner {
     val bar = incoming.periodMs * 4
     val first = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, bar)
     val target = incoming.dropMs?.toDouble() ?: incoming.trustedMixInMs?.toDouble() ?: return first
+    // A drop (or intro end) more than 32 beats / 30 s in is a song that is not built for DJs (pop,
+    // rap, rock): started there it comes in mid-song. It starts from its first bar instead.
+    if (target - first > minOf(MAX_ENTRY_MS, 32 * incoming.periodMs)) return first
     return snapNearest(target, incoming.headBars, bar).coerceAtLeast(first)
   }
 
@@ -1055,6 +1053,9 @@ object AutomixPlanner {
   /** The outgoing floor (automix-engine measures 0.28..0.65; a fixed middle here), and its fade. */
   private const val TAIL_FILL = 0.35f
   const val TAIL_FILL_MS = 6_480L
+
+  /** The furthest into the next song a cut, roll or echo brings it in (its drop, its intro's end). */
+  private const val MAX_ENTRY_MS = 30_000.0
 
   /** A drop later than this into a song is not its first drop. */
   private const val MAX_DROP_MS = 75_000L
