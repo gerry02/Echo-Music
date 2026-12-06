@@ -221,6 +221,9 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
     var playerUs: Long? = firstSongUs + streamOffsetUs
     // The next song's sample this output starts with, while the engine plays it sample-exact.
     var nextSongUs: Long? = null
+    // Whether two songs may sound together in this buffer (the blend and what follows it): only
+    // then can the sum pass full scale and need the limiter. A single song passes as it is.
+    var limiting = false
     val mixed =
       synchronized(engine) {
         engine.incomingPositionFrame?.let { nextSongUs = it * 1_000_000L / MIX_RATE }
@@ -251,8 +254,9 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
           }
         }
       }
+    limiting = synchronized(engine) { engine.state in MIXED_STATES }
     if (mixed.isEmpty()) return true
-    writeOut(mixed, playerUs, nextSongUs)
+    writeOut(mixed, playerUs, nextSongUs, limiting)
     pendingOut?.let {
       if (!super.handleBuffer(it, pendingPtsUs, 1)) return true
       pendingOut = null
@@ -394,10 +398,13 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
    * Queues [x] (48 kHz stereo float) for the output; [playerUs] is its first frame's player time,
    * [nextSongUs] its time in the next song when it is the next song's audio.
    */
-  private fun writeOut(x: FloatArray, playerUs: Long?, nextSongUs: Long? = null) {
+  private fun writeOut(x: FloatArray, playerUs: Long?, nextSongUs: Long? = null, limit: Boolean = true) {
     val frames = x.size / 2
     val buf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
-    for (v in x) buf.putShort(toPcm16(v))
+    // The limiter only where two songs are summed: on one mastered song alone its knee (0.85) would
+    // bend every loud peak of the whole listening, a saturation heard all session long.
+    if (limit) for (v in x) buf.putShort(toPcm16(v))
+    else for (v in x) buf.putShort((v.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
     buf.flip()
     synchronized(segments) { segments.addLast(longArrayOf(outputUs, playerUs ?: UNKNOWN, nextSongUs ?: UNKNOWN, epoch)) }
     pendingOut = buf
@@ -510,6 +517,9 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
     private const val HANDOVER_LEAD_MARGIN_MS = 80L
     /** Below this a mixed sample passes untouched; above it the soft limiter bends it. */
     private const val LIMIT_KNEE = 0.85f
+    /** The engine's states in which both songs can sound. */
+    private val MIXED_STATES =
+      setOf(MixEngine.State.BLENDING, MixEngine.State.EASING, MixEngine.State.READY, MixEngine.State.SWITCHING, MixEngine.State.MIXING)
     private const val FILL_AHEAD_US = 150_000L
     private const val MAX_FILL_MS = 3_000L
     /** No song is a day long: a position past this means the stream offset is missing. */

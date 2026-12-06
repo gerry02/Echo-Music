@@ -6575,9 +6575,6 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   ) {
     var plan = planned
     val engine = sink.engine
-    // The audio path has the phone to itself until the blend is over: the analysis (a neural beat
-    // tracker, megabytes of decodes) starves it, and an underrun is heard as a glitch in the blend.
-    analysisQueue.suspended = true
     try {
     // Start decoding the next song well before the blend.
     while (true) {
@@ -6585,6 +6582,10 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       if (plan.triggerTimeMs - player.currentPosition <= MIX_DECODE_LEAD_MS) break
       delay(250)
     }
+    // From here the audio path has the phone to itself until the blend is over: the analysis (a
+    // neural beat tracker, megabytes of decodes) starves it, and an underrun is heard as a glitch in
+    // the blend. Not before: the wait above can last most of the song, and the look-ahead must run.
+    analysisQueue.suspended = true
     val nextIndex = player.nextMediaItemIndex
     if (nextIndex == C.INDEX_UNSET || player.getMediaItemAt(nextIndex).mediaId != plan.nextId) return
     if (plan.triggerTimeMs - player.currentPosition < 1_000) {
@@ -6713,7 +6714,11 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       // measurement being wrong, and moving the entry by it lands the blend further off than the
       // planner had it. It may never take the entry before the song's start either.
       val beatMs = t.overlapMs * t.beatFraction
-      val limit = minOf(15.0, (beatMs / 16f).toDouble())
+      // Beat This! pairs each of the next song's beats with the outgoing one and checks they agree
+      // (BeatAlign): its offset is trusted up to a quarter of a beat — on the bench offsets of
+      // 70-120 ms were real, and fixing them is what made muddy blends sound right. The kick band
+      // (no tracker) can lock on an off-beat bassline: only a hair's breadth from it.
+      val limit = if (tracker != null) beatMs / 4.0 else minOf(15.0, beatMs / 16.0)
       val usable = lag != null && kotlin.math.abs(lag) <= limit
       automixLog(
         "mix: beats in the blend (${if (tracker != null) "beat tracker" else "kick band"}): " +
