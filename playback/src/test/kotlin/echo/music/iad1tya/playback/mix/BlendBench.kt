@@ -1,0 +1,390 @@
+package echo.music.iad1tya.playback.mix
+
+import echo.music.iad1tya.playback.audio.BeatAnalyzer
+import echo.music.iad1tya.playback.audio.MonoPcm
+import echo.music.iad1tya.playback.audio.SongStructure
+import echo.music.iad1tya.playback.crossfade.AutomixPlanner
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.exp
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+/**
+ * Acceptance bench for the pre-rendered blend: real song pairs through the same code the phone
+ * runs ([BlendRenderer] on the windows the phone decodes), and the beat error measured on what the
+ * render plays.
+ *
+ *   gradlew :playback:testGmsDebugUnitTest --tests "*BlendBench*" -Pmix.dir="<folder>;<folder>" -Pmix.pairs=40
+ *
+ * Pairs are consecutive files of each folder. Two measures of the render, both on the two songs
+ * exactly as summed over the blend: the kicks' (and else the whole band's) offset per 4-beat
+ * segment (1 ms grid, sub-ms peak), and Beat This! run on each song on its own, beats paired.
+ * Report: mixbench-out/blend/report.txt (and a WAV per pair with -Pmix.wav=true).
+ */
+class BlendBench {
+  private val rate = 48_000
+
+  @Test
+  fun bench() {
+    val dirs = System.getProperty("mix.dir")?.split(';')?.filter { it.isNotBlank() }
+    assumeTrue("set -Pmix.dir to run the blend bench", !dirs.isNullOrEmpty())
+    val maxPairs = System.getProperty("mix.pairs")?.toIntOrNull() ?: 40
+    val wav = System.getProperty("mix.wav") == "true"
+    val outDir = File("C:/Users/Nicola Gerosa/Desktop/echomusic/mixbench-out/blend").apply { mkdirs() }
+    val report = StringBuilder()
+    fun log(s: String) {
+      println(s)
+      report.appendLine(s)
+      File(outDir, "report.txt").writeText(report.toString())
+    }
+    val exts = setOf("mp3", "flac", "m4a", "opus", "webm", "ogg", "wav")
+    val perDir = (maxPairs + dirs!!.size - 1) / dirs.size
+    // Pairs a DJ would beat-match: of the first songs of each folder, those whose tempos are within
+    // 3 % (or double/half), closest first, each song used once.
+    val scan = System.getProperty("mix.scan")?.toIntOrNull() ?: 14
+    val pairs =
+      dirs.flatMap { d ->
+        val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name }?.take(scan) ?: emptyList()
+        val bpm = files.mapNotNull { f -> runCatching { analyze(decode(f.path))?.bpm }.getOrNull()?.let { f to it.toDouble() } }
+        val cands =
+          bpm.indices.flatMap { i -> (i + 1 until bpm.size).map { j -> Triple(i, j, listOf(0.5, 1.0, 2.0).minOf { m -> abs(bpm[i].second / (bpm[j].second * m) - 1) }) } }
+            .filter { it.third <= 0.03 }
+            .sortedBy { it.third }
+        val used = HashSet<Int>()
+        val chosen = ArrayList<Pair<File, File>>()
+        for ((i, j, _) in cands) {
+          if (i in used || j in used) continue
+          used += i
+          used += j
+          chosen += bpm[i].first to bpm[j].first
+          if (chosen.size >= perDir) break
+        }
+        chosen
+      }.take(maxPairs)
+    log("blend bench: ${pairs.size} pairs")
+
+    val segAll = ArrayList<Double>()
+    val kickAll = ArrayList<Double>()
+    val trackerAll = ArrayList<Double>()
+    val perPairMax = ArrayList<Double>()
+    var synced = 0
+    var fallback = 0
+    var noPlan = 0
+    var failed = 0
+    var outStretched = 0
+    for ((i, pair) in pairs.withIndex()) {
+      val (fa, fb) = pair
+      val tag = "%02d %s -> %s".format(i + 1, fa.nameWithoutExtension.take(40), fb.nameWithoutExtension.take(40))
+      try {
+        val a = decode(fa.path)
+        val b = decode(fb.path)
+        val aMs = a.size / 2 * 1000L / rate
+        val bMs = b.size / 2 * 1000L / rate
+        val ra = analyze(a)
+        val rb = analyze(b)
+        if (ra == null || rb == null) {
+          failed++
+          log("$tag: analysis failed")
+          continue
+        }
+        val plan =
+          AutomixPlanner.plan(track(ra, aMs, sectionsOf(a, ra)), track(rb, bMs, sectionsOf(b, rb)), positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
+        if (plan == null) {
+          noPlan++
+          log("$tag: no plan")
+          continue
+        }
+        // The windows the phone decodes (IncomingDecoder from these starts, these lengths).
+        val outFrom = (plan.triggerMs - BlendRenderer.PRE_MS).coerceAtLeast(0)
+        val incFrom = (plan.incomingStartMs - BlendRenderer.INCOMING_LEAD_MS).coerceAtLeast(0)
+        val src =
+          BlendSources(
+            slice(a, outFrom, BlendRenderer.outLengthMs(plan)), outFrom * rate / 1000,
+            slice(b, incFrom, BlendRenderer.incLengthMs(plan)), incFrom * rate / 1000,
+            rate,
+          )
+        val notes = ArrayList<String>()
+        val r = BlendRenderer.render(src, plan, beatThis, aMs) { notes += it }
+        if (r == null) {
+          failed++
+          log("$tag: not rendered (${plan.reason})")
+          continue
+        }
+        if (!r.synced) {
+          fallback++
+          log("$tag: ${plan.style} '${plan.reason}' -> ${r.report}")
+          notes.forEach { log("      $it") }
+          if (wav) writeWav(File(outDir, "$tag.wav".replace(Regex("[\\\\/:*?\"<>|]"), "_")), r.pcm)
+          continue
+        }
+        synced++
+        if (abs(r.stretch - 1) > 1e-6) outStretched++
+        // Measured on what plays: both songs as summed over the blend.
+        val seg = segments(r.checkOut!!, r.checkIn!!, r.beatMs)
+        val trk = trackerPairs(r.checkOut, r.checkIn, r.beatMs)
+        val kicksSigned = kickPairs(r.checkOut, r.checkIn, r.beatMs)
+        val kicks = kicksSigned.map { abs(it) }
+        // The measures checked against a known shift: the next song moved 8 ms later.
+        val shifted = MonoPcm(FloatArray(r.checkIn.samples.size).also { d ->
+          val n = 8 * r.checkIn.sampleRate / 1000
+          System.arraycopy(r.checkIn.samples, 0, d, n, d.size - n)
+        }, r.checkIn.sampleRate)
+        val calSeg = signedSegments(r.checkOut, shifted, r.beatMs)
+        val calKick = kickPairs(r.checkOut, shifted, r.beatMs)
+        kickAll += kicks
+        segAll += seg
+        trackerAll += trk
+        val mx = (seg.maxOrNull() ?: 0.0)
+        perPairMax += mx
+        log(
+          "$tag: ${r.report}\n      measured: %d segments p50 %.1f p95 %.1f max %.1f ms | Beat This! %d beats p50 %.1f p95 %.1f max %.1f ms".format(
+            seg.size, BlendRenderer.percentile(seg, 0.5), BlendRenderer.percentile(seg, 0.95), mx,
+            trk.size, BlendRenderer.percentile(trk, 0.5), BlendRenderer.percentile(trk, 0.95), trk.maxOrNull() ?: 0.0,
+          ),
+        )
+        log(
+          "      kick attacks, beat by beat: %d beats p50 %.1f p95 %.1f max %.1f ms".format(
+            kicks.size, BlendRenderer.percentile(kicks, 0.5), BlendRenderer.percentile(kicks, 0.95), kicks.maxOrNull() ?: 0.0,
+          ),
+        )
+        log(
+          "      signed medians: beat tracker per 4 beats %+.1f, kick attack %+.1f; with the next song moved +8 ms: beat tracker per 4 beats %+.1f, kick attack %+.1f".format(
+            med(signedSegments(r.checkOut, r.checkIn, r.beatMs)), med(kicksSigned), med(calSeg), med(calKick),
+          ),
+        )
+        if (wav) {
+          val o = r.checkOut.samples
+          val q = r.checkIn.samples
+          val st = FloatArray(o.size * 2) { if (it % 2 == 0) o[it / 2] else q[it / 2] }
+          writeWav(File(outDir, "$tag.stems.wav".replace(Regex("[\\\\/:*?\"<>|]"), "_")), st, r.checkOut.sampleRate)
+        }
+        notes.forEach { log("      $it") }
+        if (wav) writeWav(File(outDir, "$tag.wav".replace(Regex("[\\\\/:*?\"<>|]"), "_")), r.pcm)
+      } catch (e: Throwable) {
+        failed++
+        log("$tag: error ${e.javaClass.simpleName}: ${e.message}")
+      }
+    }
+    log("")
+    log("pairs ${pairs.size}: synced $synced, no-sync transitions $fallback, no plan $noPlan, failed $failed")
+    log(
+      "beat error over synced blends, Beat This! per 4 beats (${segAll.size} segments): p50 %.1f p95 %.1f max %.1f ms".format(
+        BlendRenderer.percentile(segAll, 0.5), BlendRenderer.percentile(segAll, 0.95), segAll.maxOrNull() ?: 0.0,
+      ),
+    )
+    log(
+      "beat error, Beat This! on each rendered song (${trackerAll.size} beats): p50 %.1f p95 %.1f max %.1f ms".format(
+        BlendRenderer.percentile(trackerAll, 0.5), BlendRenderer.percentile(trackerAll, 0.95), trackerAll.maxOrNull() ?: 0.0,
+      ),
+    )
+    log(
+      "beat error, kick attack beat by beat (${kickAll.size} beats): p50 %.1f p95 %.1f max %.1f ms".format(
+        BlendRenderer.percentile(kickAll, 0.5), BlendRenderer.percentile(kickAll, 0.95), kickAll.maxOrNull() ?: 0.0,
+      ),
+    )
+    log("incoming songs stretched or tempo-ramped: 0 (always 1.0x); outgoing songs stretched: $outStretched of $synced")
+  }
+
+  /** |offset| (ms) per 4 beats: Beat This! on each song, the next song's beats against the outgoing ones, averaged. */
+  private fun segments(out: MonoPcm, inc: MonoPcm, beatMs: Double): List<Double> = signedSegments(out, inc, beatMs).map { abs(it) }
+
+  /**
+   * Beat by beat, independent of any correlation: where each song's kick attack starts (the low band
+   * envelope crossing half its rise, interpolated between samples), around each beat Beat This! finds
+   * in the outgoing song. Only beats where both songs have a clear kick.
+   */
+  private fun kickPairs(out: MonoPcm, inc: MonoPcm, beatMs: Double): List<Double> {
+    val sr = out.sampleRate
+    fun envelope(x: FloatArray): FloatArray {
+      // Two one-pole low passes at 150 Hz, rectified: instant attack, ~1 ms release.
+      val a = exp(-2 * PI * 150.0 / sr).toFloat()
+      val rel = exp(-1000.0 / sr).toFloat()
+      val e = FloatArray(x.size)
+      var y1 = 0f
+      var y2 = 0f
+      var env = 0f
+      for (i in x.indices) {
+        y1 = (1 - a) * x[i] + a * y1
+        y2 = (1 - a) * y1 + a * y2
+        val r = abs(y2)
+        env = if (r > env) r else rel * env + (1 - rel) * r
+        e[i] = env
+      }
+      return e
+    }
+    val eo = envelope(out.samples)
+    val ei = envelope(inc.samples)
+    fun attack(e: FloatArray, centerMs: Double): Pair<Double, Float>? {
+      val half = (beatMs / 3 * sr / 1000).toInt()
+      val c = (centerMs * sr / 1000).toInt()
+      val lo = (c - half).coerceAtLeast(1)
+      val hi = (c + half).coerceAtMost(e.size - 1)
+      if (hi - lo < 10) return null
+      var pk = lo
+      for (i in lo until hi) if (e[i] > e[pk]) pk = i
+      if (pk <= lo) return null
+      var floor = e[pk]
+      for (i in lo until pk) if (e[i] < floor) floor = e[i]
+      val level = floor + (e[pk] - floor) / 2
+      var i = pk
+      while (i > lo && e[i - 1] > level) i--
+      if (i <= lo) return null
+      val f = (level - e[i - 1]) / (e[i] - e[i - 1]).coerceAtLeast(1e-9f)
+      return ((i - 1 + f) * 1000.0 / sr) to (e[pk] - floor)
+    }
+    val total = out.samples.size
+    val piece = 30 * sr
+    val centers = ArrayList<Double>()
+    var s = 0
+    while (s + 4 * sr <= total) {
+      val e = minOf(total, s + piece)
+      beatThis.track(MonoPcm(out.samples.copyOfRange(s, e), sr))?.beatsMs?.forEach { centers += s * 1000.0 / sr + it }
+      if (e == total) break
+      s = e
+    }
+    val found = centers.mapNotNull { c -> val o = attack(eo, c); val q = attack(ei, c); if (o != null && q != null) o to q else null }
+    if (found.isEmpty()) return emptyList()
+    val strongO = found.map { it.first.second }.sorted()[found.size / 2] * 0.4f
+    val strongI = found.map { it.second.second }.sorted()[found.size / 2] * 0.4f
+    return found
+      .filter { it.first.second >= strongO && it.second.second >= strongI }
+      .map { it.second.first - it.first.first }
+      .filter { abs(it) < beatMs / 4 }
+  }
+
+  private fun med(xs: List<Double>): Double = if (xs.isEmpty()) Double.NaN else xs.sorted()[xs.size / 2]
+
+  /** Signed (next song later = positive), per 4 beats. */
+  private fun signedSegments(out: MonoPcm, inc: MonoPcm, beatMs: Double): List<Double> =
+    trackerSigned(out, inc, beatMs).groupBy { (it.first / (4 * beatMs)).toInt() }.values.filter { it.size >= 2 }.map { g -> g.map { it.second }.average() }
+
+  /** Beat This! on each song alone, each next-song beat against the nearest outgoing one: |ms|. */
+  private fun trackerPairs(out: MonoPcm, inc: MonoPcm, beatMs: Double): List<Double> = trackerSigned(out, inc, beatMs).map { abs(it.second) }
+
+  /** (ms into the blend, ms the next song's beat is later than the outgoing one's). */
+  private fun trackerSigned(out: MonoPcm, inc: MonoPcm, beatMs: Double): List<Pair<Double, Double>> {
+    val total = out.samples.size
+    val piece = 30 * out.sampleRate
+    val res = ArrayList<Pair<Double, Double>>()
+    var s = 0
+    while (s + 4 * out.sampleRate <= total) {
+      val e = minOf(total, s + piece)
+      val o = beatThis.track(MonoPcm(out.samples.copyOfRange(s, e), out.sampleRate))
+      val q = beatThis.track(MonoPcm(inc.samples.copyOfRange(s, e), inc.sampleRate))
+      if (o != null && q != null) {
+        for (x in q.beatsMs) {
+          val y = o.beatsMs.minByOrNull { abs(it - x) } ?: continue
+          if (abs(x - y) < beatMs / 4) res += (s * 1000.0 / out.sampleRate + x) to (x - y)
+        }
+      }
+      if (e == total) break
+      s = e
+    }
+    return res
+  }
+
+  private fun slice(x: FloatArray, fromMs: Long, lenMs: Long): FloatArray {
+    val frames = x.size / 2
+    val s = (fromMs * rate / 1000).toInt().coerceIn(0, frames)
+    val e = ((fromMs + lenMs) * rate / 1000).toInt().coerceIn(s, frames)
+    return x.copyOfRange(s * 2, e * 2)
+  }
+
+  private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): List<SongStructure.Section>? {
+    val feat = SongStructure.Features(rate)
+    val frames = x.size / 2
+    feat.add(FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 })
+    val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
+    return SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate)
+  }
+
+  private fun track(r: BeatAnalyzer.Result, durationMs: Long, sections: List<SongStructure.Section>?) =
+    AutomixPlanner.Track(
+      bpm = r.bpm,
+      confidence = r.confidence,
+      firstBeatOffsetMs = r.firstBeatOffsetMs,
+      durationMs = durationMs,
+      downbeatOffsetMs = r.downbeatOffsetMs,
+      headAnchorMs = r.headAnchorMs,
+      tailAnchorMs = r.tailAnchorMs,
+      mixInMs = r.mixInPointMs,
+      mixOutMs = r.mixOutPointMs,
+      firstSoundMs = r.firstSoundMs,
+      lastSoundMs = r.lastSoundMs,
+      keyPitchClass = r.keyPitchClass,
+      keyIsMinor = r.keyIsMinor,
+      firstVocalMs = r.firstVocalMs,
+      lastVocalMs = r.lastVocalMs,
+      sections = sections,
+    )
+
+  /** The windows the phone analyzes: 18 s mid, the first 20 s, the last 30 s. */
+  private fun analyze(x: FloatArray): BeatAnalyzer.Result? {
+    BeatAnalyzer.tracker = beatThis
+    BeatAnalyzer.vocals = silero
+    val frames = x.size / 2
+    fun mono(fromMs: Long, lenMs: Long): Pair<MonoPcm, Long> {
+      val start = (fromMs * rate / 1000).toInt().coerceIn(0, frames)
+      val end = ((fromMs + lenMs) * rate / 1000).toInt().coerceIn(start, frames)
+      return MonoPcm(FloatArray(end - start) { i -> (x[(start + i) * 2] + x[(start + i) * 2 + 1]) / 2 }, rate) to start * 1000L / rate
+    }
+    val durationMs = frames * 1000L / rate
+    val middle = mono(durationMs / 2 - 9_000, 18_000)
+    val head = mono(0, 20_000)
+    val tail = mono(durationMs - 30_000, 30_000)
+    return BeatAnalyzer.analyzePcm(
+      BeatAnalyzer.Windows(
+        durationMs = durationMs,
+        middle = middle.first,
+        middleStartMs = middle.second,
+        head = head.first,
+        headStartMs = head.second,
+        tail = tail.first,
+        tailStartMs = tail.second,
+      )
+    )
+  }
+
+  private fun decode(path: String): FloatArray {
+    val proc =
+      ProcessBuilder("ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-ac", "2", "-ar", "$rate", "-")
+        .redirectError(ProcessBuilder.Redirect.INHERIT)
+        .start()
+    val bytes = proc.inputStream.readBytes()
+    check(proc.waitFor() == 0) { "ffmpeg could not decode $path" }
+    val shorts = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+    return FloatArray(shorts.remaining()) { shorts.get(it) / 32768f }
+  }
+
+  private fun writeWav(file: File, x: FloatArray, sr: Int = rate) {
+    val data = ByteBuffer.allocate(x.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+    for (v in x) data.putShort((v.coerceIn(-1f, 1f) * 32767).toInt().toShort())
+    RandomAccessFile(file, "rw").use { f ->
+      f.setLength(0)
+      val h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+      h.put("RIFF".toByteArray()).putInt(36 + x.size * 2).put("WAVE".toByteArray())
+      h.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(2).putInt(sr).putInt(sr * 4).putShort(4).putShort(16)
+      h.put("data".toByteArray()).putInt(x.size * 2)
+      f.write(h.array())
+      f.write(data.array())
+    }
+  }
+
+  companion object {
+    private val beatThis by lazy {
+      val dir = File("src/main/assets/beatthis")
+      echo.music.iad1tya.playback.audio.BeatThisTracker(
+        File(dir, "mel_spectrogram.onnx").readBytes(),
+        File(dir, "beat_this_small.onnx").readBytes(),
+      )
+    }
+    private val silero by lazy {
+      echo.music.iad1tya.playback.audio.SileroVocalDetector(File("src/main/assets/silero/silero_vad.onnx").readBytes())
+    }
+  }
+}

@@ -334,7 +334,48 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     note = "armed: mix at frame $triggerFrame, next from frame ${inc.startFrame}, speed ${plan.incomingSpeed}"
   }
 
+  /** The transition rendered ahead, when it is played from a render (see [armRendered]). */
+  private var rendered: RenderedMix? = null
+
+  /**
+   * Arms a transition rendered ahead ([BlendRenderer]): the output is the render from the sample
+   * the player's outgoing song is matched to it, the audio thread only copies, and the player is
+   * joined again on the next song after the blend. Both songs' beats were lined up and checked on
+   * the render itself, the next song at its own tempo.
+   */
+  fun armRendered(outgoingId: String, incomingId: String, plan: AutomixPlanner.Plan, blend: RenderedBlend) {
+    reset()
+    this.outgoingId = outgoingId
+    this.incomingId = incomingId
+    this.plan = plan
+    speed = 1.0
+    triggerFrame = blend.outStartFrame + blend.triggerIndex
+    blendFrames = (blend.blendEndIndex - blend.triggerIndex).toLong().coerceAtLeast(1)
+    bothAudibleFrames = blend.bothAudibleFrames
+    val co = blend.checkOut
+    val ci = blend.checkIn
+    if (co != null && ci != null && co.sampleRate == CHECK_RATE) {
+      checkOut = co.samples
+      checkIn = ci.samples
+      checkLen = minOf(co.samples.size, ci.samples.size)
+      checkBeatMs = blend.beatMs
+    } else {
+      checkOut = FloatArray(0)
+      checkIn = FloatArray(0)
+      checkLen = 0
+    }
+    rendered = RenderedMix(blend, channels)
+    state = State.WAITING
+    note = "armed (rendered): ${blend.report}"
+  }
+
+  private fun syncRendered(r: RenderedMix) {
+    state = r.state
+    if (r.note.isNotEmpty()) note = r.note
+  }
+
   fun reset() {
+    rendered = null
     state = State.IDLE
     plan = null
     outgoingId = null
@@ -380,6 +421,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
    */
   val handoverDue: Boolean
     get() {
+      if (rendered != null) return state == State.READY
       if (!earlyHandover) return state == State.READY
       if (state == State.READY) return true
       if (state != State.BLENDING || nextA < handoverAtFrame) return false
@@ -407,7 +449,8 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   /** The next song's frame our next output sample is of (exact once it plays raw). */
   val incomingPositionFrame: Long?
     get() =
-      when (state) {
+      if (rendered != null) rendered?.incomingFrame
+      else when (state) {
         State.BLENDING, State.EASING -> incSong(inc.nominalPosition().toLong())
         State.READY, State.SWITCHING -> incSong(inc.exactPosition())
         else -> null
@@ -423,7 +466,8 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   /** Where the player should be sent: the next song's frame now (null before the blend). */
   val handoverFrame: Long?
     get() =
-      when (state) {
+      if (rendered != null) rendered?.incomingFrame
+      else when (state) {
         State.BLENDING -> incSong(inc.nominalPosition().toLong())
         State.READY -> incSong(inc.exactPosition())
         else -> null
@@ -432,7 +476,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   /** How far the blend is (0..1), for the screen to show the next song from halfway. */
   val blendProgress: Float
     get() =
-      when (state) {
+      rendered?.progress ?: when (state) {
         State.WAITING -> 0f
         State.BLENDING -> progressAt(nextA.toDouble())
         State.IDLE -> 0f
@@ -449,6 +493,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
    * the player may still hand over a few of them: they stand for frames of our own decode.
    */
   fun processOutgoing(block: FloatArray, frames: Int, songFrame: Long): FloatArray {
+    rendered?.let { r -> return r.processOutgoing(block, frames, songFrame).also { syncRendered(r) } }
     val p = plan ?: return block
     if (state == State.SWITCHING || state == State.MIXING) return fill(frames)
     if (state == State.DONE || state == State.IDLE) return block
@@ -637,6 +682,11 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
    * raw. Called once, at the exact point the output's speed changes (or the flush, at speed 1).
    */
   fun switchToNext() {
+    rendered?.let { r ->
+      r.switchToNext()
+      syncRendered(r)
+      return
+    }
     if (state != State.BLENDING && state != State.WAITING && state != State.READY) return
     if (state == State.WAITING) {
       note = "switched before the blend"
@@ -660,6 +710,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
 
   /** Mixed output when the player gives nothing of the next song yet (its seek, a gap). */
   fun fill(frames: Int): FloatArray {
+    rendered?.let { r -> return r.fill(frames).also { syncRendered(r) } }
     if (state != State.SWITCHING && state != State.MIXING) return FloatArray(frames * channels)
     return mixAfterSwitch(inc.take(frames, channels), frames)
   }
@@ -671,6 +722,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
    * that landed behind catches up, more when the player's audio is joined after ours.
    */
   fun processIncoming(block: FloatArray, frames: Int, songFrame: Long): FloatArray {
+    rendered?.let { r -> return r.processIncoming(block, frames, songFrame).also { syncRendered(r) } }
     when (state) {
       State.MIXING -> return mixAfterSwitch(block, frames)
       State.SWITCHING -> Unit

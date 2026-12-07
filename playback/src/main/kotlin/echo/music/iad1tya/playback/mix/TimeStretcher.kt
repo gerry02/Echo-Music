@@ -15,10 +15,20 @@ import kotlin.math.sqrt
  * output is the input itself, sample for sample, from [exactInputPosition] on. That is how the
  * mixed song is handed over to the player playing the same song without a seam.
  */
-class TimeStretcher(private val channels: Int, sampleRate: Int, startFrame: Long = 0L) {
+class TimeStretcher(
+  private val channels: Int,
+  sampleRate: Int,
+  startFrame: Long = 0L,
+  /**
+   * How far (ms) a frame may be placed from where the tempo puts it. 10 ms is the live default; a
+   * blend rendered ahead uses less, so every beat of the stretched song stays within that of its
+   * computed place (its beats are lined up by arithmetic on those places).
+   */
+  toleranceMs: Double = 10.0,
+) {
   private val frameLen = ((sampleRate * 0.040).toInt() / 2) * 2
   private val hop = frameLen / 2
-  private val tolerance = (sampleRate * 0.010).toInt()
+  private val tolerance = (sampleRate * toleranceMs / 1000.0).toInt()
   private val window = FloatArray(frameLen) { i -> (0.5 - 0.5 * cos(2 * PI * i / frameLen)).toFloat() }
 
   /** Input frames per output frame: above 1 plays faster. */

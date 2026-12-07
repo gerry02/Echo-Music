@@ -1079,8 +1079,38 @@ object AutomixPlanner {
       }
     // As long as the next song's intro lasts: the blend is its build to the drop.
     while (beats > 32 && dropAt - beats * inPeriod < inFirstBar - inPeriod) beats -= 32
+    // Two voices never over each other: while the outgoing song still sings on its phrase (a
+    // chorus to its last bar), the next song's first line waits for that phrase to end — its verse
+    // comes in where the chorus stops, not over its last lines. Its drop is where its first line
+    // is, then; the blend is shortened to the intro it has before that line, and still ends on the
+    // phrase boundary. Without 8 beats of intro before its voice, no blend here.
+    var landing = dropAt
+    // Where the blend will end: the phrase boundary (as laid out below).
+    val endAt =
+      when {
+        alignEnd -> minOf(limit, snapNearest(toMs, out.tailBars, bar))
+        hotStart -> from + floor((limit - from) / (32 * beat)).coerceAtLeast(1.0) * 32 * beat
+        else -> from + beats * beat
+      }
+    val firstLine = incoming.firstVocalMs?.toDouble()
+    val outSingsAt = { t: Double -> out.lastVocalMs?.let { it >= t } == true }
+    if (firstLine != null && firstLine < landing - inPeriod) {
+      // Where the next song's first line lands in the outgoing song's time.
+      val lineAt = endAt - (landing - firstLine) / inPeriod * beat
+      if (outSingsAt(lineAt + beat)) {
+        landing = snapNearest(firstLine, incoming.headBars, inBar).let { if (it > firstLine + inPeriod) it - inBar else it }
+        val before = landing - (inFirstBar - inPeriod)
+        val options = listOf(beats, 32, 16, 8).filter { it <= beats }.distinct()
+        beats = options.firstOrNull { it * inPeriod <= before } ?: return null
+        note = "$note, its first line after the outgoing one's"
+      }
+    }
     if (beats * beat < minMs) return null
-    val start = dropAt - beats * inPeriod
+    val start = landing - beats * inPeriod
+    if (!alignEnd && !hotStart && landing != dropAt) {
+      // The blend shortened: it still ends where the outgoing phrase does.
+      from = endAt - beats * beat
+    }
     if (start < inFirstBar - inPeriod) return null
     if (alignEnd) {
       from = minOf(limit, snapNearest(toMs, out.tailBars, bar)) - beats * beat

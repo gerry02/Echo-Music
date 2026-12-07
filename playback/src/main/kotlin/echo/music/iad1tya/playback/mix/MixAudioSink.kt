@@ -92,61 +92,6 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
       override fun run() = fillDuringHandover()
     }
 
-  /**
-   * The last [RECENT_SECONDS] of what the player handed this sink, mono at [RECENT_RATE], labelled
-   * in song time exactly as the engine labels the outgoing song: the reference the blend's
-   * alignment measures its own decode of the song against (on the phone the two sat ~60 ms apart).
-   */
-  private val recentLock = Any()
-  private val recent = FloatArray(RECENT_RATE * RECENT_SECONDS)
-  /** The song-time index (at [RECENT_RATE]) the next recorded sample must have, to be contiguous. */
-  private var recentNext = Long.MIN_VALUE
-  private var recentCount = 0
-  private var recentStream = -1
-
-  private fun recordRecent(x: FloatArray, n: Int, songFrame: Long) {
-    val step = MIX_RATE / RECENT_RATE
-    synchronized(recentLock) {
-      // Sample k sits at the mix frame k * step: the average of that frame and its neighbours
-      // (symmetric, so it adds no delay) where they are in this buffer.
-      var k = Math.floorDiv(songFrame + step - 1, step.toLong())
-      if (streamId != recentStream || k != recentNext) {
-        recentCount = 0
-        recentStream = streamId
-      }
-      val cap = recent.size
-      while (true) {
-        val j = (k * step - songFrame).toInt()
-        if (j >= n) break
-        val v =
-          if (j in 1 until n - 1) {
-            (x[(j - 1) * 2] + x[(j - 1) * 2 + 1] + x[j * 2] + x[j * 2 + 1] + x[(j + 1) * 2] + x[(j + 1) * 2 + 1]) / 6f
-          } else {
-            (x[j * 2] + x[j * 2 + 1]) * 0.5f
-          }
-        recent[Math.floorMod(k, cap.toLong()).toInt()] = v
-        k++
-        if (recentCount < cap) recentCount++
-      }
-      recentNext = k
-    }
-  }
-
-  /**
-   * The song playing now as the player gave it over its last [seconds] (at most [RECENT_SECONDS]),
-   * and the song time (ms) of its first sample. Null with less than 5 s since the song started or
-   * was last seeked.
-   */
-  fun recentPlayed(seconds: Int = RECENT_SECONDS): Pair<echo.music.iad1tya.playback.audio.MonoPcm, Double>? =
-    synchronized(recentLock) {
-      val want = minOf(recentCount, seconds * RECENT_RATE)
-      if (want < RECENT_RATE * 5 || recentStream != streamId) return null
-      val first = recentNext - want
-      val cap = recent.size.toLong()
-      val out = FloatArray(want) { i -> recent[Math.floorMod(first + i, cap).toInt()] }
-      echo.music.iad1tya.playback.audio.MonoPcm(out, RECENT_RATE) to first * 1000.0 / RECENT_RATE
-    }
-
   fun markOutgoingStream() {
     outgoingStream = streamId
   }
@@ -272,7 +217,6 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
     val firstSongUs = resamplerBaseUs + firstOutFrame * 1_000_000L / MIX_RATE
     // Counted in frames from the resampler's start, so consecutive buffers are exactly contiguous.
     val songFrame = resamplerBaseUs * MIX_RATE / 1_000_000L + firstOutFrame
-    recordRecent(resampled, n, songFrame)
 
     var playerUs: Long? = firstSongUs + streamOffsetUs
     // The next song's sample this output starts with, while the engine plays it sample-exact.
@@ -563,9 +507,6 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
 
   companion object {
     const val MIX_RATE = 48_000
-    /** The played-audio reference: enough rate for the attacks, little memory. */
-    private const val RECENT_RATE = 16_000
-    private const val RECENT_SECONDS = 12
     private const val UNKNOWN = Long.MIN_VALUE
     /** The lead the first hand-over of a session uses, before one is measured. */
     private const val DEFAULT_HANDOVER_LEAD_MS = 150L

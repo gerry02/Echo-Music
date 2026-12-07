@@ -667,9 +667,11 @@ object MixAlign {
     withinMs: Double,
     /** The band read: the kick's (150 Hz) between two songs, wider for one song against itself. */
     lowPassHz: Double = 150.0,
+    /** The shortest stretch (ms) read: a whole blend by default, a few bars for a check per segment. */
+    minHops: Int = 4_000,
   ): Double? {
     val hops = (overlapMs / HOP_MS).toInt()
-    if (hops < 4_000) return null
+    if (hops < minHops) return null
     val a = kickOnsets(out, outWindowMs, outFromMs, 1.0, hops, lowPassHz) ?: return null
     val b = kickOnsets(inc, incWindowMs, incFromMs, speed, hops, lowPassHz) ?: return null
     val maxLag = (withinMs / HOP_MS).toInt()
@@ -721,8 +723,14 @@ object MixAlign {
     val a1 = -2 * cw / a0
     val a2 = (1 - alpha) / a0
     val smooth = 1 - kotlin.math.exp(-1.0 / (0.003 * rate))
-    val from = maxOf(0, first)
+    // The filters start from silence: run them ~100 ms before the window so its first hops do not
+    // read that start as an attack (the same false attack at the same place in both songs would
+    // pull every reading to 0 ms). Where the song has no 100 ms before, those hops read no attack.
+    val warm = (0.1 * rate).toInt()
+    val from = maxOf(0, first - warm)
+    val settled = from + warm
     val to = minOf(x.size, last)
+    if (to <= from) return null
     val env = FloatArray(to - from)
     var z1 = 0.0
     var z2 = 0.0
@@ -737,7 +745,7 @@ object MixAlign {
     }
     val log = DoubleArray(hops) { k ->
       val i = (first + k * samplesPerHop).toInt()
-      if (i < from || i >= to) Double.NaN else kotlin.math.ln(env[i - from] + 1e-10)
+      if (i < settled || i >= to) Double.NaN else kotlin.math.ln(env[i - from] + 1e-10)
     }
     var valid = 0
     val onsets =
