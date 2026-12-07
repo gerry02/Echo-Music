@@ -266,10 +266,24 @@ object BlendRenderer {
       }
     }
 
+    // The next song's beats as its grid lays them (it is not stretched): its own beat-tracker list
+    // is a few ms off beat by beat, and on a song with few clear beats off by tens, which the check
+    // then read as the blend being off and "corrected" away from where the kicks meet. Only when that
+    // list kept to a line, though: the grid's phase comes from it, and from a list that does not (a
+    // tempo read from the median gap alone) the grid can be a third of a beat off, and the check
+    // would then only agree with itself. There the list itself is the reference, as before.
+    val inGrid = if (incFit.rmsMs.isNaN()) incBeats.toList() else run {
+      val k0 = ((sMs - 1_000 - gIn.beatMs) / gIn.period).toInt()
+      val k1 = ((sMs + lMs + 1_000 - gIn.beatMs) / gIn.period).toInt()
+      (k0..k1).map { gIn.beatMs + it * gIn.period }
+    }
     var residuals = DoubleArray(0)
     var how = ""
     var accepted = false
     var renderedR = r
+    // The best try that passed, kept for when a refinement after it only made things worse.
+    var best: Triple<Double, Double, Pair<DoubleArray, String>>? = null
+    var bestP95 = Double.MAX_VALUE
     for (attempt in 0 until TRIES) {
       if (renderedR != r) {
         tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
@@ -280,7 +294,7 @@ object BlendRenderer {
       // out, against the next song's beats where they now fall, averaged four beats at a time (one
       // beat of it is ~10 ms off; four, ~5).
       val check =
-        trackerCheck(tracker, tl22, kTMs, lMs, gIn.period, incBeats.map { incIndex(it, delta) * 1000.0 / rate })
+        trackerCheck(tracker, tl22, kTMs, lMs, gIn.period, inGrid.map { incIndex(it, delta) * 1000.0 / rate })
           ?: return null to "too few beats in the render to check"
       residuals = check.second.map { it.second }.toDoubleArray()
       how = check.first
@@ -294,6 +308,10 @@ object BlendRenderer {
       log(
         "blend render: try ${attempt + 1}: ${residuals.size} segments ($how): p95 %.1f max %.1f ms, mean %+.1f, drift %+.1f ms over the blend".format(p95, max, mean, drift),
       )
+      if (pass && p95 < bestP95) {
+        bestP95 = p95
+        best = Triple(r, delta, residuals to how)
+      }
       if (pass && (abs(mean) < 2.0 && (abs(drift) < MIN_DRIFT_MS || residuals.size < 3) || attempt == TRIES - 1)) {
         accepted = true
         break
@@ -305,8 +323,19 @@ object BlendRenderer {
       // try when the residual was a drift.
       delta -= mean * rate / 1000
       if (abs(drift) >= MIN_DRIFT_MS && residuals.size >= 3) {
-        r = (r * (1 - b)).coerceIn(1 - MAX_STRETCH, 1 + MAX_STRETCH)
+        // Half of it: the drift read over three or four segments is noisy, and the whole of it
+        // overshot, flipping its sign from one try to the next.
+        r = (r * (1 - b / 2)).coerceIn(1 - MAX_STRETCH, 1 + MAX_STRETCH)
       }
+    }
+    if (!accepted) best?.let { (bR, bDelta, bRes) ->
+      r = bR
+      delta = bDelta
+      residuals = bRes.first
+      how = bRes.second
+      if (renderedR != r) tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
+      accepted = true
+      log("blend render: kept the best try that passed, p95 %.1f ms".format(bestP95))
     }
     if (!accepted) {
       return null to "beats still %.1f ms apart (p95) after $TRIES tries".format(percentile(residuals.map { abs(it) }, 0.95))

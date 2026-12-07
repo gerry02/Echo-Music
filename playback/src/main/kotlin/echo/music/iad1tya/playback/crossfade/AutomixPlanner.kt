@@ -1013,8 +1013,13 @@ object AutomixPlanner {
         t += phrase
       }
     }
-    // Never leaving before 60 % of the song.
-    val fit = starts.filter { (t, _) -> t + phrase <= limit && t >= earliest && t >= out.durationMs * 0.6 }
+    // Never leaving before 60 % of the song. Nor a phrase the outgoing song drops inside: its bass
+    // went (a short break), came back with its drop, and only then the next song took over — bass
+    // out, bass in, then a song with less of it. The blend ends where that drop would come instead.
+    val dropsInside = { t: Double ->
+      sections.any { it.kind == SongStructure.Kind.DROP && it.startMs > t + 2 * out.periodMs && it.startMs < t + phrase - 2 * out.periodMs }
+    }
+    val fit = starts.filter { (t, _) -> t + phrase <= limit && t >= earliest && t >= out.durationMs * 0.6 && !dropsInside(t) }
     // A phrase of a late breakdown first (the next drop in place of the outgoing one), then the
     // last phrase the song has.
     val from =

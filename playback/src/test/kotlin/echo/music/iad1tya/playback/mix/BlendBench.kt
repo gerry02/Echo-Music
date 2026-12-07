@@ -96,8 +96,13 @@ class BlendBench {
         val lastOut = ra.lastVocalMs?.let { "%.1f s before its end".format((aMs - it) / 1000.0) } ?: "-"
         val firstIn = rb.firstVocalMs?.let { "%.1f s".format(it / 1000.0) } ?: "-"
         log("$tag: voice, outgoing ${voice(a, aMs)}; next ${voice(b, bMs)}; last line out $lastOut, first line next $firstIn")
+        val secA = sectionsOf(a, ra)
         val plan =
-          AutomixPlanner.plan(track(ra, aMs, sectionsOf(a, ra)), track(rb, bMs, sectionsOf(b, rb)), positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
+          AutomixPlanner.plan(track(ra, aMs, secA), track(rb, bMs, sectionsOf(b, rb)), positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
+        log(
+          "$tag: outgoing sections " + (secA?.joinToString { "${it.kind} %.1f-%.1f s".format(it.startMs / 1000.0, it.endMs / 1000.0) } ?: "none") +
+            (plan?.let { "; blend %.1f-%.1f s of %.1f".format(it.triggerMs / 1000.0, (it.triggerMs + it.overlapMs) / 1000.0, aMs / 1000.0) } ?: ""),
+        )
         if (plan == null) {
           noPlan++
           log("$tag: no plan")

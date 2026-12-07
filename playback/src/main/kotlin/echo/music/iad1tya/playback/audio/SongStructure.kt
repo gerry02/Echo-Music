@@ -218,11 +218,19 @@ object SongStructure {
       i = j
     }
     // A drop starts on the bar where the bass comes in: the phrase grid can put it a bar or two off
-    // (the user heard drops landing late). Within two bars of it, the biggest rise of the bass.
+    // (the user heard drops landing late). Within two bars of it, the biggest rise of the bass; or
+    // as much as half a phrase before it, where the bass came back whole halfway through the phrase
+    // before (a 4-bar break then the drop, one phrase of the grid: read as all breakdown, the drop
+    // 16 beats late — a blend then ran over the outgoing drop and swapped after it).
     for (q in 1 until out.size) {
       if (out[q].kind != Kind.DROP) continue
       val k = Math.round((out[q].startMs - first) / barMs).toInt()
-      val best = (maxOf(1, k - 2)..minOf(bars - 1, k + 2)).maxByOrNull { bLow[it] - bLow[it - 1] } ?: continue
+      val back = (maxOf(1, k - PHRASE_BARS / 2) until maxOf(1, k - 2)).filter { b ->
+        b < bars && (b until minOf(k, bars)).all { bLow[it] >= 0.6 } && bLow[b - 1] < 0.3
+      }
+      val best =
+        back.firstOrNull()
+          ?: (maxOf(1, k - 2)..minOf(bars - 1, k + 2)).maxByOrNull { bLow[it] - bLow[it - 1] } ?: continue
       if (best == k) continue
       val at = ms(best)
       if (at <= out[q - 1].startMs || at >= out[q].endMs) continue
