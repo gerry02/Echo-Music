@@ -173,7 +173,15 @@ object BeatAnalyzer {
       var reachedEnd = false
       val source = dataSourceFactory.createDataSource()
       try {
-        source.open(DataSpec.Builder().setUri(Uri.parse(mediaId)).setKey(mediaId).build())
+        // The same seed address the player's items carry (MediaItemExt.playbackSeedUri). A bare id
+        // has no scheme: whenever the resolver answered "it is on the phone" and passed the spec on
+        // unchanged, DefaultDataSource opened it as a local file — "analysis fetch for X stopped at
+        // 0 bytes: FileNotFoundException: X: open failed: ENOENT" for the whole queue after a song
+        // was reloaded from YouTube. The player's own items go through the cache on that path.
+        val seed =
+          if (Uri.parse(mediaId).scheme == null) "https://music.youtube.com/watch?v=${Uri.encode(mediaId)}"
+          else mediaId
+        source.open(DataSpec.Builder().setUri(Uri.parse(seed)).setKey(mediaId).build())
         java.io.FileOutputStream(tempFile).use { out ->
           val buf = ByteArray(64 * 1024)
           while (copied < maxBytes) {

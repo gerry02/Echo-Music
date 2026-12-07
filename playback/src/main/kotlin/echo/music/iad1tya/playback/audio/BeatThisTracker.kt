@@ -25,7 +25,14 @@ fun interface BeatTracker {
  */
 class BeatThisTracker(melModel: ByteArray, beatModel: ByteArray) : BeatTracker, Closeable {
   private val env = OrtEnvironment.getEnvironment()
-  private val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
+  // Its threads sleep between jobs instead of spinning: a spinning pool held two cores busy for
+  // the whole analysis, and the audio path, starved, glitched while it ran.
+  private val options =
+    OrtSession.SessionOptions().apply {
+      setIntraOpNumThreads(2)
+      addConfigEntry("session.intra_op.allow_spinning", "0")
+      addConfigEntry("session.inter_op.allow_spinning", "0")
+    }
   private val mel = env.createSession(melModel, options)
   private val net = env.createSession(beatModel, options)
   private val melInput = mel.inputNames.first()

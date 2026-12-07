@@ -825,8 +825,11 @@ object AutomixPlanner {
         while (beats > MIN_BLEND_BEATS && mo + beats * outPeriod > hardEnd) beats -= 4
         // An outro too short to hold eight bars: the blend left there is a snatch — a few seconds of
         // the next song's intro over the outgoing song's last bars, heard as "a very fast transition".
-        // The echo out and the cut say it on the beat, so the choice is theirs (choose() has both).
-        if (beats < 4 * 8) return null
+        // It keeps eight bars and ends where the stream still carries it (the trigger below falls
+        // back to "as late as a whole blend fits"). It used to give up here for the echo out or the
+        // cut, but those no longer play for a clean pair: two solid beats ended in a plain fade
+        // ("smooth: no room left for a beat-matched blend").
+        if (beats < 4 * 8) beats = 4 * 8
       }
     }
     // A blend holds the two tempos against each other for its whole length, and a grid measured with
@@ -1048,26 +1051,46 @@ object AutomixPlanner {
     val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, inBar)
     val drop = (incoming.dropMs ?: incoming.trustedMixInMs)?.toDouble()
     var note = why
+    var hotStart = false
     val dropAt =
       if (drop != null) {
         snapNearest(drop, incoming.headBars, inBar)
       } else {
         // No drop near the start (a techno intro of a minute and more): the next song from its first
         // bar, its intro (beat, no voice) under the outgoing phrases, as a DJ lays a long intro in.
-        val intro = incoming.sections?.firstOrNull()?.takeIf { it.kind == SongStructure.Kind.INTRO } ?: return null
-        val voiceAt = (incoming.firstVocalMs ?: Long.MAX_VALUE).toDouble()
-        val room = minOf(intro.endMs.toDouble(), voiceAt) - inFirstBar
-        while (beats > 32 && beats * inPeriod > room) beats -= 32
-        if (beats * inPeriod > room) return null
-        note = "$why, the next song from its first bar"
-        inFirstBar + beats * inPeriod
+        val intro = incoming.sections?.firstOrNull()?.takeIf { it.kind == SongStructure.Kind.INTRO }
+        if (intro == null) {
+          // It starts at full power (no intro, or no sections measured): its first bars come in
+          // under the outgoing phrase's last 16 beats, bass killed and mids down, and take over on
+          // the phrase boundary — how a DJ brings in a track with no intro. These pairs used to get
+          // a plain fade ("no room left for a beat-matched blend") though both had a solid beat.
+          beats = 16
+          hotStart = true
+          note = "$why, the next song starts hot: in from its first bar"
+          inFirstBar + beats * inPeriod
+        } else {
+          val voiceAt = (incoming.firstVocalMs ?: Long.MAX_VALUE).toDouble()
+          val room = minOf(intro.endMs.toDouble(), voiceAt) - inFirstBar
+          while (beats > 32 && beats * inPeriod > room) beats -= 32
+          if (beats * inPeriod > room) return null
+          note = "$why, the next song from its first bar"
+          inFirstBar + beats * inPeriod
+        }
       }
     // As long as the next song's intro lasts: the blend is its build to the drop.
     while (beats > 32 && dropAt - beats * inPeriod < inFirstBar - inPeriod) beats -= 32
     if (beats * beat < minMs) return null
     val start = dropAt - beats * inPeriod
     if (start < inFirstBar - inPeriod) return null
-    if (alignEnd) from = minOf(limit, snapNearest(toMs, out.tailBars, bar)) - beats * beat
+    if (alignEnd) {
+      from = minOf(limit, snapNearest(toMs, out.tailBars, bar)) - beats * beat
+    } else if (hotStart) {
+      // The short blend into a hot start ends on the last whole phrase boundary after [from] that the
+      // song still carries (not halfway through a phrase): its last 16 beats.
+      val phrase = 32 * beat
+      val phrases = floor((limit - from) / phrase).coerceAtLeast(1.0)
+      from += phrases * phrase - beats * beat
+    }
     // The outgoing floor lasts what is left of the song (the player must still be on it).
     val spare = out.audibleEndMs - (from + beats * beat) - HANDOVER_ROOM_MS - ease
     val fillMs = spare.toLong().coerceIn(0L, TAIL_FILL_MS)
@@ -1161,7 +1184,7 @@ object AutomixPlanner {
         // differently in the log: tempos far apart, or a blend that no longer fits before the end.
         abs(unstretched(foldRatio(out.bpm / incoming.bpm)) - 1f) > MAX_TEMPO_CHANGE ->
           "smooth: tempos too far apart"
-        else -> "smooth: no room left for a beat-matched blend"
+        else -> "smooth: no beat-matched blend could be placed (confidence %.2f/%.2f)".format(out.confidence, incoming.confidence)
       },
     )
   }
