@@ -67,6 +67,17 @@ class MixBench {
         force = System.getProperty("mix.style")?.takeIf { it != "NOSTEMS" && it != "STEMS" }?.let { AutomixPlanner.Style.valueOf(it) },
         stems = separator != null && System.getProperty("mix.style") == "STEMS",
       ) ?: error("no plan")
+    // -Pmix.flavour=<Smart Crossmix style> (-Pmix.length=SHORT|MEDIUM|LONG): a manual style, as the
+    // phone renders it when chosen in the settings.
+    System.getProperty("mix.flavour")?.let { name ->
+      plan =
+        AutomixPlanner.planStyled(
+          track(ra, aMs, sa), track(rb, bMs, sb), positionMs = 0, fadeMs = 8_000,
+          flavour = AutomixPlanner.Flavour.valueOf(name),
+          lengthBeats = AutomixPlanner.beatsForLength(System.getProperty("mix.length")),
+          tailRoomMs = 7_000L,
+        ) ?: error("no plan for $name")
+    }
     log(
       "plan: ${plan.reason}: mix at %.2f s for %.1f s, B from %.2f s at x%.4f, bass swap at %.2f"
         .format(plan.triggerMs / 1000.0, plan.overlapMs / 1000.0, plan.incomingStartMs / 1000.0, plan.incomingSpeed, plan.bassSwapAt)

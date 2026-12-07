@@ -128,7 +128,10 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
           val rest = lowHp[c][1].run(lowHp[c][0].run(x))
           val mid = highLp[c][1].run(highLp[c][0].run(rest))
           val hi = highHp[c][1].run(highHp[c][0].run(rest))
-          val eq = lo * (1 - curBass) + mid * (1 - curMid) + hi * (1 - curHigh)
+          // The bass is killed outright (two basslines must never sound together); the mids and
+          // highs are shelved, down to -26 dB, along a curve in dB: a mixer's EQ, which sounds
+          // natural where a linear kill thinned the song and still let a voice through half-way.
+          val eq = lo * (1 - curBass) + mid * shelf(curMid) + hi * shelf(curHigh)
           v = x + (eq - x) * curEq
         } else if (eqRunning[c]) {
           eqRunning[c] = false
@@ -168,6 +171,9 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
     }
   }
 
+  /** A band's gain for a cut of [cut] (0..1): 0 dB to [SHELF_DB], even in dB. */
+  private fun shelf(cut: Float): Double = if (cut <= 0f) 1.0 else Math.pow(10.0, SHELF_DB * cut / 20.0)
+
   /** The EQ is heard only while a band is cut (and eased out after). */
   private val eqWanted: Boolean
     get() = bassCut > 0.001f || midCut > 0.001f || highCut > 0.001f
@@ -205,6 +211,8 @@ class ChannelStrip(private val sampleRate: Int, private val channels: Int) {
     /** How long the EQ takes to come in or go out (the all-pass phase shift is not heard). */
     private const val EQ_EASE_MS = 40.0
     private const val EQ_OFF = 0.0005f
+    /** The mid and high shelves' deepest cut (a DJ mixer's EQ, not a full kill). */
+    private const val SHELF_DB = -26.0
     private const val MIN_HP_HZ = 20.0
     private const val MAX_HP_HZ = 900.0
     private const val MAX_LP_HZ = 20_000.0

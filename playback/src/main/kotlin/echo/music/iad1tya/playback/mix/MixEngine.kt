@@ -178,6 +178,41 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     }
   }
 
+  // A tape stop (Smart Crossmix's Tape Stop): from its start the outgoing song's frames are kept and
+  // read back at [tapeRate] (1 plays, 0 has stopped), pitch and all, like a platter slowing down.
+  // It reads behind the player, never ahead, so what it needs has always arrived.
+  private var tapeRate = 1f
+  private var tapeStartFrame = -1L
+  private var tapePos = 0.0
+  private var tapeHist = FloatArray(0)
+  private var tapeHistFrames = 0
+
+  private fun tapeBlock(src: FloatArray, off: Int, frames: Int, t: Long): FloatArray {
+    if (tapeStartFrame < 0) {
+      tapeStartFrame = t
+      tapePos = 0.0
+      tapeHistFrames = 0
+    }
+    val need = (tapeHistFrames + frames) * channels
+    if (need > tapeHist.size) tapeHist = tapeHist.copyOf(maxOf(need, tapeHist.size * 2, rate * channels))
+    System.arraycopy(src, off, tapeHist, tapeHistFrames * channels, frames * channels)
+    tapeHistFrames += frames
+    val out = FloatArray(frames * channels)
+    for (i in 0 until frames) {
+      val ip = tapePos.toInt()
+      val fr = (tapePos - ip).toFloat()
+      if (ip + 1 < tapeHistFrames) {
+        for (c in 0 until channels) {
+          val a = tapeHist[ip * channels + c]
+          val b = tapeHist[(ip + 1) * channels + c]
+          out[i * channels + c] = a + (b - a) * fr
+        }
+      }
+      tapePos += tapeRate
+    }
+    return out
+  }
+
   /** The next song's frame by which its vocals are in: the handover waits for it. */
   private var revealUntil = Long.MIN_VALUE
 
@@ -282,13 +317,16 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     outSource = outgoing
     out.start(outgoing, msToFrames(outgoingFromMs), 1.0 / speed)
     stripA = ChannelStrip(rate, channels).apply { gain = 1f }
-    if (plan.style == AutomixPlanner.Style.ECHO_OUT) {
+    if (plan.style == AutomixPlanner.Style.ECHO_OUT || plan.flavour == AutomixPlanner.Flavour.ECHO_FADE) {
       // Repeats every half beat of the outgoing song, each at 55 %.
       val beatFrames = (blendFrames * plan.beatFraction).toInt()
       stripA.setEchoDelay(beatFrames / 2, 0.55f)
     }
     stripB = ChannelStrip(rate, channels)
     state = State.WAITING
+    tapeStartFrame = -1L
+    tapeRate = 1f
+    tapeHistFrames = 0
     // A new blend records its own check (one not taken from before is dropped).
     checkOut = FloatArray(0)
     checkIn = FloatArray(0)
@@ -579,9 +617,13 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
         }
         if (stripA.gain > AUDIBLE && stripB.gain > AUDIBLE) bothAudibleFrames += n
         val b = inc.take(n, channels)
+        // A tape stop plays the outgoing song slowed down, from what it gave since the stop began.
+        val tape = tapeRate < 1f || tapeStartFrame >= 0
+        val aSrc = if (tape) tapeBlock(src, o, n, t) else src
+        val aOff = if (tape) 0 else o
         // Before the strips: they may filter in place.
-        if (state == State.BLENDING) recordCheck(src, o, b, n)
-        stripA.processAdd(src, o, result, f * channels, n)
+        if (state == State.BLENDING) recordCheck(aSrc, aOff, b, n)
+        stripA.processAdd(aSrc, aOff, result, f * channels, n)
         stripB.processAdd(b, 0, result, f * channels, n)
       }
       f += n
@@ -727,6 +769,7 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
     stripA.highPass = mix.outHighPass
     stripA.lowPass = mix.outLowPass
     stripA.echo = mix.outEcho
+    tapeRate = mix.outTapeRate
     stripB.gain = mix.inGain * (if (switched) 1f else nextLevel)
     stripB.bassCut = mix.inBassCut
     stripB.midCut = mix.inMidCut

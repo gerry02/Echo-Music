@@ -96,8 +96,12 @@ import echo.music.iad1tya.constants.CrossfadeDurationKey
 import echo.music.iad1tya.constants.CrossfadeEnabledKey
 import echo.music.iad1tya.constants.CrossfadeGaplessKey
 import echo.music.iad1tya.constants.CrossmixLengthKey
+import echo.music.iad1tya.constants.CrossmixStuntsKey
+import echo.music.iad1tya.constants.CrossmixStyleKey
 import echo.music.iad1tya.playback.smart.CrossmixLength
 import echo.music.iad1tya.playback.smart.CrossmixPlanner
+import echo.music.iad1tya.playback.smart.CrossmixSettings
+import echo.music.iad1tya.playback.smart.CrossmixStyle
 import echo.music.iad1tya.constants.DisableLoadMoreWhenRepeatAllKey
 import echo.music.iad1tya.constants.DiscordTokenKey
 import echo.music.iad1tya.constants.DspReverbPresetKey
@@ -6440,6 +6444,20 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
    * the output joins the player's audio there without a seam.
    */
   /**
+   * The Smart Crossmix style chosen in the settings, as this engine renders it: "Auto" (the
+   * default) leaves the transition to the planner; with DJ stunts off a stunt style (Tape Stop) falls
+   * back to Smooth Blend, as Smart Crossmix's own resolution does.
+   */
+  private suspend fun crossmixFlavour(): AutomixPlanner.Flavour {
+    val styleName = dataStore.get(CrossmixStyleKey, CrossmixStyle.AUTO.name)
+    val style = runCatching { CrossmixStyle.valueOf(styleName) }.getOrDefault(CrossmixStyle.AUTO)
+    if (style == CrossmixStyle.AUTO) return AutomixPlanner.Flavour.NONE
+    val stunts = dataStore.get(CrossmixStuntsKey, true)
+    val resolved = CrossmixPlanner.resolveStyle(CrossmixSettings(style = style, stunts = stunts))
+    return runCatching { AutomixPlanner.Flavour.valueOf(resolved.name) }.getOrDefault(AutomixPlanner.Flavour.NONE)
+  }
+
+  /**
    * Logs how far the next song's beats fell from the outgoing ones in the blend as it was mixed
    * (both songs as the engine took them, before their EQ): the alignment's result, measured.
    */
@@ -6976,16 +6994,32 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     val outBeatMs = if (outBeat.bpm > 0f) 60_000.0 / outBeat.bpm else 500.0
     val handoverRoom =
       maxOf(MIX_TAIL_ROOM_MS, (maxOf(MIX_EASE_BEATS * outBeatMs, AutomixPlanner.TAIL_FILL_MS.toDouble()) + 1_500).toLong())
+    // Smart Crossmix: "Auto" is this planner's own choice; any other style is the listener's, over
+    // the length preset, placed and beat-aligned by the same planner and rendered by the engine.
+    val flavour = crossmixFlavour()
     val transition =
-      AutomixPlanner.plan(
-        out = outTrack,
-        incoming = inTrack,
-        positionMs = player.currentPosition,
-        fadeMs = crossfadeDuration.toLong(),
-        beatSync = AUTOMIX_BEAT_SYNC,
-        // Room for the engine's hand-over: it eases the next song back to its tempo after the blend.
-        tailRoomMs = handoverRoom,
-      )
+      if (flavour == AutomixPlanner.Flavour.NONE) {
+        AutomixPlanner.plan(
+          out = outTrack,
+          incoming = inTrack,
+          positionMs = player.currentPosition,
+          fadeMs = crossfadeDuration.toLong(),
+          beatSync = AUTOMIX_BEAT_SYNC,
+          // Room for the engine's hand-over: it eases the next song back to its tempo after the blend.
+          tailRoomMs = handoverRoom,
+        )
+      } else {
+        AutomixPlanner.planStyled(
+          out = outTrack,
+          incoming = inTrack,
+          positionMs = player.currentPosition,
+          fadeMs = crossfadeDuration.toLong(),
+          flavour = flavour,
+          lengthBeats = AutomixPlanner.beatsForLength(dataStore.get(CrossmixLengthKey, CrossmixLength.MEDIUM.name)),
+          beatSync = AUTOMIX_BEAT_SYNC,
+          tailRoomMs = handoverRoom,
+        )
+      }
     if (transition == null) {
       automixDebugInfo.value = partialDebug.copy(status = "fallback: trigger out of range")
       automixLog("plan $currentId -> $nextId: plain crossfade, too late to plan (pos ${player.currentPosition})")

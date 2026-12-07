@@ -798,7 +798,7 @@ fun PlayerSettings(
               Material3SettingsItem(
                 icon = painterResource(R.drawable.timer),
                 title = { Text("Crossmix length preset") },
-                description = { Text(crossmixLength.label) },
+                description = { Text(if (crossmixStyle == CrossmixStyle.AUTO) "${crossmixLength.label} (Auto chooses its own length)" else crossmixLength.label) },
                 onClick = { showCrossmixLengthDialog = true },
               ),
             )

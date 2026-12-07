@@ -222,7 +222,134 @@ object AutomixPlanner {
     val easeMs: Long = -1L,
     /** The next song builds under the outgoing phrase and drops on the cue (a DJ's EQ hand-over). */
     val dropOnCue: Boolean = false,
+    /** A style the listener chose (Smart Crossmix, manual): its curves instead of the planner's. */
+    val flavour: Flavour = Flavour.NONE,
   )
+
+  /**
+   * Smart Crossmix's manual styles (the names of its settings), rendered by this engine on the
+   * placement the planner found: the next song's landing point (its drop, or the one) stays where
+   * the planner put it, on the outgoing phrase, and the style decides how the songs get there.
+   */
+  enum class Flavour {
+    /** The planner's own choice (Smart Crossmix "Auto"). */
+    NONE,
+    /** Equal power, one bassline at a time, the voices kept apart by their mids. */
+    SMOOTH_BLEND,
+    /** The next song comes up with no bass; the basslines swap on its drop. */
+    BASS_SWAP,
+    /** The outgoing song's last beat rings out in a beat-synced echo over the next song's one. */
+    ECHO_FADE,
+    /** The outgoing song thins under a rising high-pass into the next song's beat. */
+    FILTER_SWEEP,
+    /** A two-bar build (the outgoing song thinning and lifting) into the next song's drop. */
+    ENERGY_LIFT,
+    /** A long, gentle hand-over: the outgoing song dulls under a low-pass, the next one rises. */
+    CHILL_DROP,
+    /** The outgoing song slows to a halt like a stopped turntable; the next one lands on the one. */
+    TAPE_STOP,
+  }
+
+  /** Beats of a manual transition per Smart Crossmix length preset (by its name). */
+  fun beatsForLength(lengthName: String?): Int =
+    when (lengthName) {
+      "SHORT" -> 16
+      "LONG" -> 64
+      else -> 32
+    }
+
+  /**
+   * A manual Smart Crossmix transition: [flavour] over [lengthBeats] beats of the outgoing song.
+   * Placed by the planner (the same analysis, phrases and alignment as the automatic mix): the next
+   * song's landing point (its drop on a phrase boundary, or the one of an echo) becomes the style's
+   * cue, the blend built around it. Two songs without a common beat keep the planner's time-based
+   * placement and get the style's curves over it.
+   */
+  fun planStyled(
+    out: Track,
+    incoming: Track?,
+    positionMs: Long,
+    fadeMs: Long,
+    flavour: Flavour,
+    lengthBeats: Int,
+    beatSync: Boolean = true,
+    tailRoomMs: Long = 0L,
+  ): Plan? {
+    val auto = plan(out, incoming, positionMs, fadeMs, beatSync, tailRoomMs) ?: return null
+    if (flavour == Flavour.NONE) return auto
+    val beatMs = if (auto.style != Style.SMOOTH) auto.overlapMs * auto.beatFraction.toDouble() else 0.0
+    if (beatMs <= 0.0 || incoming == null) {
+      // No beat in common: the style over the planner's fade (its length is the user's crossfade
+      // length times the preset); a "bar" there is two seconds.
+      val bar = (2_000.0 / auto.overlapMs.coerceAtLeast(1)).toFloat().coerceIn(0.02f, 0.25f)
+      return auto.copy(
+        flavour = flavour,
+        bassSwapAt = cueFor(flavour, 4f / bar).coerceIn(0.3f, 0.9f),
+        beatFraction = bar / 4f,
+        filters = true,
+        dropOnCue = false,
+        reason = "${auto.reason}; manual: $flavour",
+      )
+    }
+    val speed = auto.incomingSpeed.toDouble()
+    // The landing point: where the next song's drop meets the outgoing phrase boundary (a phrase
+    // blend ends there), or the one of an echo out (its cue).
+    val landFrac = if (auto.dropOnCue || auto.style == Style.BEAT_MATCH) 1.0 else auto.bassSwapAt.toDouble()
+    val landOut = auto.triggerMs + auto.overlapMs * landFrac
+    val landIn = auto.incomingStartMs + auto.overlapMs * landFrac * speed
+    val ease = easeNeeded(auto.incomingSpeed)
+    val latestEnd = out.audibleEndMs - HANDOVER_ROOM_MS - ease
+    val earliest = positionMs + 1_000.0
+    var beats = lengthBeats.coerceIn(8, 64)
+    while (beats > 8 && beats * beatMs > MAX_LONG_BLEND_MS) beats /= 2
+    var shift = 0 // phrases (32 beats) the landing moves back so the blend's tail fits
+    fun fits(b: Int, s: Int): Boolean {
+      val c = cueFor(flavour, b.toFloat())
+      val land = landOut - s * 32 * beatMs
+      val start = land - c * b * beatMs
+      val inStart = landIn - s * 32 * beatMs * speed - c * b * beatMs * speed
+      return start >= earliest && start + b * beatMs <= latestEnd && inStart >= 0.0
+    }
+    while (!fits(beats, shift)) {
+      when {
+        beats > 8 -> beats /= 2
+        shift < 2 -> {
+          shift++
+          beats = lengthBeats.coerceIn(8, 64)
+        }
+        else -> return auto.copy(flavour = flavour, reason = "${auto.reason}; manual: $flavour on the planner's placement")
+      }
+    }
+    val c = cueFor(flavour, beats.toFloat())
+    val land = landOut - shift * 32 * beatMs
+    val start = land - c * beats * beatMs
+    val inStart = landIn - shift * 32 * beatMs * speed - c * beats * beatMs * speed
+    return auto.copy(
+      style = Style.BEAT_MATCH,
+      triggerMs = start.roundToLong(),
+      incomingStartMs = inStart.roundToLong().coerceAtLeast(0L),
+      overlapMs = (beats * beatMs).roundToLong(),
+      bassSwapAt = c,
+      beatFraction = 1f / beats,
+      filters = true,
+      outLoop = null,
+      inLoop = null,
+      tailFill = 0f,
+      tailFillMs = 0L,
+      dropOnCue = false,
+      flavour = flavour,
+      reason = "manual $flavour, $beats beats, landing on the planner's cue" +
+        (if (shift > 0) " a phrase earlier" else "") + " (${auto.reason})",
+    )
+  }
+
+  /** Where a manual style lands the next song in a blend of [beats] beats (0..1). */
+  private fun cueFor(flavour: Flavour, beats: Float): Float =
+    when (flavour) {
+      Flavour.SMOOTH_BLEND, Flavour.CHILL_DROP -> 0.5f
+      // A bar after the landing: the outgoing song leaves (or echoes, or has stopped) within it.
+      else -> (1f - 4f / beats).coerceIn(0.5f, 0.95f)
+    }
 
   /** Length of the filtered blend between two songs with a beat that are not beat-synced. */
   const val FILTERED_BLEND_MS = 16_000L
@@ -594,9 +721,24 @@ object AutomixPlanner {
     var score = 0f
     if (out.hasBeat && candidate.hasBeat) {
       val off = abs(foldRatio(out.bpm / candidate.bpm) - 1f)
-      if (off <= MAX_TEMPO_CHANGE) score += 2f - off / MAX_TEMPO_CHANGE
+      // A tempo match is only worth what the two grids are worth (a shaky grid drifts in a blend).
+      val sure = minOf(out.confidence, candidate.confidence).coerceIn(0.5f, 1f)
+      if (off <= MAX_TEMPO_CHANGE) score += (2f - off / MAX_TEMPO_CHANGE) * sure
     }
     if (keysCompatible(out, candidate) == true) score += 1f
+    // The energy carries on (DJ mix studies: sets ride an energy line, a sudden fall empties the
+    // floor): the next song's first drop against the outgoing song's last full-power section.
+    val outEnergy = out.sections?.lastOrNull { it.kind == SongStructure.Kind.BODY || it.kind == SongStructure.Kind.DROP }?.energy
+    val inEnergy = candidate.sections?.firstOrNull { it.kind == SongStructure.Kind.DROP || it.kind == SongStructure.Kind.BODY }?.energy
+    if (outEnergy != null && inEnergy != null) {
+      val fall = outEnergy - inEnergy
+      if (fall > 25) score -= 0.5f else if (abs(fall) <= 10) score += 0.25f
+    }
+    // Two voices at once is the clash listeners hear first: a verse running to the outgoing song's
+    // end into a song that sings from its first seconds.
+    val outSingsToTheEnd = out.lastVocalMs?.let { it >= out.durationMs - 15_000 } == true
+    val inSingsAtOnce = candidate.firstVocalMs?.let { it <= 8_000 } == true
+    if (outSingsToTheEnd && inSingsAtOnce) score -= 0.5f
     return score
   }
 
@@ -1055,7 +1197,75 @@ object AutomixPlanner {
     val outHighCut: Float = 0f,
     val inMidCut: Float = 0f,
     val inHighCut: Float = 0f,
+    /** The outgoing song's playback rate, pitch and all (a tape stop): 1 plays, 0 has stopped. */
+    val outTapeRate: Float = 1f,
   )
+
+  /** A manual Smart Crossmix style's curves, its cue at [Plan.bassSwapAt]. */
+  private fun flavourMix(plan: Plan, p: Float): Mix {
+    val c = plan.bassSwapAt
+    val beat = plan.beatFraction
+    val bar = 4 * beat
+    return when (plan.flavour) {
+      Flavour.NONE -> mixAt(plan, p)
+      Flavour.BASS_SWAP -> dropOnCue(plan, p)
+      Flavour.ECHO_FADE -> mixAt(plan.copy(style = Style.ECHO_OUT, flavour = Flavour.NONE), p)
+      Flavour.CHILL_DROP -> mixAt(plan.copy(style = Style.SMOOTH, filters = true, flavour = Flavour.NONE), p)
+      Flavour.SMOOTH_BLEND -> {
+        val g = EqualPowerCurve.calculateGains(p)
+        val swap = smoothstep(ramp(p, c - bar / 2, c + bar / 2))
+        Mix(
+          outGain = g.outgoingGain,
+          inGain = g.incomingGain,
+          outBassCut = swap,
+          inBassCut = 1f - swap,
+          // Vocal-safe: one voice at a time, by the mids.
+          outMidCut = 0.6f * smoothstep(ramp(p, 0.3f, 0.8f)),
+          inMidCut = 0.6f * (1f - smoothstep(ramp(p, 0.2f, 0.7f))),
+        )
+      }
+      Flavour.FILTER_SWEEP -> {
+        val sweep = smoothstep(ramp(p, 0f, c))
+        val land = smoothstep(ramp(p, c - beat, c))
+        Mix(
+          outGain = kotlin.math.cos(PI / 2 * ramp(p, c, minOf(1f, c + bar))).toFloat(),
+          inGain = 0.7f * smoothstep(ramp(p, 0f, c - beat)) + 0.3f * land,
+          outHighPass = 0.85f * sweep,
+          outBassCut = smoothstep(ramp(p, c - bar, c)),
+          inBassCut = 1f - land,
+          inHighPass = 0.6f * (1f - smoothstep(ramp(p, c - bar, c))),
+          inMidCut = 0.5f * (1f - land),
+        )
+      }
+      Flavour.ENERGY_LIFT -> {
+        val build = smoothstep(ramp(p, c - 2 * bar, c))
+        val land = smoothstep(ramp(p, c - 0.05f * beat, c + 0.05f * beat))
+        Mix(
+          outGain = (1f + 0.12f * build) * (1f - smoothstep(ramp(p, c, minOf(1f, c + bar / 2)))),
+          inGain = 0.5f * smoothstep(ramp(p, 0f, c - 2 * bar)) + 0.5f * land,
+          outBassCut = smoothstep(ramp(p, c - 2 * bar, c - bar)),
+          outHighPass = 0.9f * build,
+          inBassCut = 1f - land,
+          inHighPass = 0.7f * (1f - 0.5f * build) * (1f - land),
+          inHighCut = 0.3f * (1f - build),
+          inMidCut = 0.6f * (1f - land),
+        )
+      }
+      Flavour.TAPE_STOP -> {
+        // A bar before the one the outgoing song starts to slow (a turntable's platter stopping),
+        // pitch and all, and has stopped on the one, where the next song lands.
+        val stop = ramp(p, c - bar, c)
+        val rate = (1f - stop).let { it * it }
+        val land = smoothstep(ramp(p, c - 0.03f * beat, c + 0.05f * beat))
+        Mix(
+          outGain = if (p >= c) 0f else 1f - smoothstep(ramp(p, c - 0.25f * beat, c)),
+          inGain = land,
+          outTapeRate = if (p >= c) 0f else rate,
+          outBassCut = 0.3f * stop,
+        )
+      }
+    }
+  }
 
   /** 3.6 kHz on the outgoing low-pass, 320 Hz on the incoming high-pass (their scales). */
   private const val OUT_DARK = 0.51f
@@ -1092,6 +1302,7 @@ object AutomixPlanner {
 
   fun mixAt(plan: Plan, progress: Float): Mix {
     val p = progress.coerceIn(0f, 1f)
+    if (plan.flavour != Flavour.NONE) return flavourMix(plan, p)
     if (plan.style == Style.BEAT_MATCH && plan.dropOnCue) return dropOnCue(plan, p)
     if (plan.style == Style.ECHO_OUT) {
       // Bars 1-3: the next song rises thin under the outgoing phrase, which thins out. The last

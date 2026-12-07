@@ -110,6 +110,33 @@ class TransitionChoiceTest {
     assertTrue("${plan.overlapMs} ms", plan.overlapMs <= 1_000L)
   }
 
+  /** Smart Crossmix's manual styles: the next song's drop still lands on the planner's cue. */
+  @Test
+  fun everyManualStyleLandsTheDropWhereThePlannerPutIt() {
+    val out = track(sections = radioEdit, lastVocal = 190_000L)
+    val next = track(sections = radioEdit, firstVocal = 20_000)
+    for (flavour in AutomixPlanner.Flavour.entries.filter { it != AutomixPlanner.Flavour.NONE }) {
+      val plan = AutomixPlanner.planStyled(out, next, 100_000, 8_000, flavour, 32, tailRoomMs = 7_000)!!
+      assertEquals(flavour, plan.flavour)
+      // On the cue the next song is at its drop (16.25 s), the outgoing one on its phrase boundary.
+      val cue = plan.overlapMs * plan.bassSwapAt.toDouble()
+      assertEquals("$flavour", 16_250.0, plan.incomingStartMs + cue * plan.incomingSpeed, 2.0)
+      assertEquals("$flavour", 192_250.0, plan.triggerMs + cue, 2.0)
+      assertTrue("$flavour ends in the song", plan.triggerMs + plan.overlapMs <= 200_250 - 1_500)
+      for (k in 0..100) {
+        val m = AutomixPlanner.mixAt(plan, k / 100f)
+        for (v in listOf(m.outGain, m.inGain, m.outBassCut, m.inBassCut, m.outHighPass, m.inHighPass, m.outMidCut, m.inMidCut, m.outTapeRate)) {
+          assertTrue("$flavour at $k: $m", v.isFinite() && v >= 0f && v <= 1.2f)
+        }
+      }
+    }
+    // Auto is the planner's own transition.
+    assertEquals(
+      AutomixPlanner.plan(out, next, 100_000, 8_000, tailRoomMs = 7_000),
+      AutomixPlanner.planStyled(out, next, 100_000, 8_000, AutomixPlanner.Flavour.NONE, 32, tailRoomMs = 7_000),
+    )
+  }
+
   @Test
   fun everyStyleCanBeAskedFor() {
     val out = track(sections = radioEdit, lastVocal = 176_000)
