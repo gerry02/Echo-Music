@@ -22,6 +22,53 @@ class IncomingDecoder(
   private val maxSeconds: Int = 120,
 ) : PcmSource {
 
+  companion object {
+    /**
+     * The song from [startMs] for [lengthMs], decoded exactly as the mix decodes it (the same seek,
+     * the same timestamps, the same start sample), mono at [rate]. The blend's alignment reads the
+     * songs through this: the analysis decoder ([echo.music.iad1tya.playback.audio.BeatAnalyzer.decodeWindow])
+     * labels its first sample with the seek's packet time, and on the phone that sits tens of ms
+     * from what the mix plays (the blend checks: ~60 ms late after every blend). Null when fewer
+     * than 4 s could be read.
+     */
+    fun window(
+      openSource: () -> MediaDataSource,
+      startMs: Long,
+      lengthMs: Long,
+      rate: Int,
+      shouldCancel: () -> Boolean = { false },
+    ): echo.music.iad1tya.playback.audio.MonoPcm? {
+      val frames = (lengthMs * rate / 1000).toInt()
+      if (frames <= 0) return null
+      val seconds = (lengthMs / 1000).toInt() + 2
+      val decoder = IncomingDecoder(openSource, startMs.coerceAtLeast(0L), rate, bufferSeconds = seconds, maxSeconds = seconds).start()
+      try {
+        val chunk = FloatArray(4096 * 2)
+        val mono = FloatArray(frames)
+        var got = 0
+        val deadline = android.os.SystemClock.elapsedRealtime() + WINDOW_TIMEOUT_MS
+        while (got < frames) {
+          if (shouldCancel() || decoder.failed != null) return null
+          val n = decoder.read(chunk, minOf(4096, frames - got))
+          if (n == 0) {
+            if (decoder.finished && decoder.available == 0) break
+            if (android.os.SystemClock.elapsedRealtime() > deadline) return null
+            Thread.sleep(5)
+            continue
+          }
+          for (i in 0 until n) mono[got + i] = (chunk[i * 2] + chunk[i * 2 + 1]) * 0.5f
+          got += n
+        }
+        if (got < rate * 4) return null
+        return echo.music.iad1tya.playback.audio.MonoPcm(if (got == frames) mono else mono.copyOf(got), rate)
+      } finally {
+        decoder.stop()
+      }
+    }
+
+    private const val WINDOW_TIMEOUT_MS = 20_000L
+  }
+
   private val lock = Object()
   private val ring = FloatArray(outRate * 2 * bufferSeconds)
   private var readPos = 0L

@@ -665,11 +665,13 @@ object MixAlign {
     speed: Double,
     overlapMs: Double,
     withinMs: Double,
+    /** The band read: the kick's (150 Hz) between two songs, wider for one song against itself. */
+    lowPassHz: Double = 150.0,
   ): Double? {
     val hops = (overlapMs / HOP_MS).toInt()
     if (hops < 4_000) return null
-    val a = kickOnsets(out, outWindowMs, outFromMs, 1.0, hops) ?: return null
-    val b = kickOnsets(inc, incWindowMs, incFromMs, speed, hops) ?: return null
+    val a = kickOnsets(out, outWindowMs, outFromMs, 1.0, hops, lowPassHz) ?: return null
+    val b = kickOnsets(inc, incWindowMs, incFromMs, speed, hops, lowPassHz) ?: return null
     val maxLag = (withinMs / HOP_MS).toInt()
     val scores = DoubleArray(2 * maxLag + 1)
     for (li in scores.indices) {
@@ -701,6 +703,7 @@ object MixAlign {
     fromMs: Double,
     step: Double,
     hops: Int,
+    lowPassHz: Double = 150.0,
   ): DoubleArray? {
     val rate = pcm.sampleRate
     if (rate <= 0) return null
@@ -709,7 +712,7 @@ object MixAlign {
     val samplesPerHop = HOP_MS / 1000.0 * rate * step
     val last = (first + hops * samplesPerHop).toInt() + 1
     if (last <= 0 || first >= x.size) return null
-    val w = 2 * Math.PI * 150.0 / rate
+    val w = 2 * Math.PI * minOf(lowPassHz, rate * 0.45) / rate
     val cw = kotlin.math.cos(w)
     val alpha = kotlin.math.sin(w) / (2 * 0.7071067811865476)
     val a0 = 1 + alpha

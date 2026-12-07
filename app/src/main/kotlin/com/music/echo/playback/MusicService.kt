@@ -832,8 +832,14 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
    */
   private val mixCalibration by lazy { getSharedPreferences("automix_calibration", MODE_PRIVATE) }
   @Volatile private var mixBiasMs = Double.NaN
+  /** The trim on top of a measured player offset: what the blend checks still found left over. */
+  @Volatile private var mixTrimMs = Double.NaN
 
-  private fun mixBias(): Double {
+  private fun mixBias(direct: Boolean): Double {
+    if (direct) {
+      if (mixTrimMs.isNaN()) mixTrimMs = runCatching { mixCalibration.getFloat("trim_ms", 0f).toDouble() }.getOrDefault(0.0)
+      return mixTrimMs
+    }
     if (mixBiasMs.isNaN()) mixBiasMs = runCatching { mixCalibration.getFloat("bias_ms", 0f).toDouble() }.getOrDefault(0.0)
     return mixBiasMs
   }
@@ -6504,6 +6510,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     check: Triple<echo.music.iad1tya.playback.audio.MonoPcm, echo.music.iad1tya.playback.audio.MonoPcm, Double>,
     /** The calibration the blend's alignment applied; null when it was not lined up. */
     appliedBiasMs: Double? = null,
+    /** Whether the player's offset was measured for it (the trim) or not (the fallback). */
+    direct: Boolean = false,
   ) {
     val (out, inc, beatMs) = check
     val ms = out.samples.size * 1000.0 / out.sampleRate
@@ -6523,10 +6531,13 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     // most of the way each time (a wrong check moves it only so far). A residual past 150 ms is a
     // check that took the wrong beat, not a calibration.
     if (r != null && appliedBiasMs != null && kotlin.math.abs(r.lagMs) < MIX_BIAS_MAX_RESIDUAL_MS) {
-      val next = (appliedBiasMs + MIX_BIAS_GAIN * r.lagMs).coerceIn(-MIX_BIAS_LIMIT_MS, MIX_BIAS_LIMIT_MS)
-      mixBiasMs = next
-      runCatching { mixCalibration.edit().putFloat("bias_ms", next.toFloat()).apply() }
-      automixLog("blend check: calibration %+.1f -> %+.1f ms".format(appliedBiasMs, next))
+      val limit = if (direct) MIX_TRIM_LIMIT_MS else MIX_BIAS_LIMIT_MS
+      val next = (appliedBiasMs + MIX_BIAS_GAIN * r.lagMs).coerceIn(-limit, limit)
+      if (direct) mixTrimMs = next else mixBiasMs = next
+      runCatching { mixCalibration.edit().putFloat(if (direct) "trim_ms" else "bias_ms", next.toFloat()).apply() }
+      automixLog(
+        "blend check: ${if (direct) "trim" else "calibration"} %+.1f -> %+.1f ms".format(appliedBiasMs, next),
+      )
     }
   }
 
@@ -6540,6 +6551,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     val engine = sink.engine
     // The calibration this blend's alignment applied: only such a blend's check can correct it.
     var alignedBiasMs: Double? = null
+    var alignedDirect = false
     try {
     // Start decoding the next song well before the blend.
     mixWaitingUnanalyzed = !pairAnalyzed
@@ -6651,27 +6663,50 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
                 } else {
                   playerCache
                 }
+              val outKey = mixCacheKey(plan.currentId)
+              val nextKey = mixCacheKey(plan.nextId)
+              val cancelled = { !isActive }
+              // Both songs decoded exactly as the mix decodes the next one (the same decoder, seek
+              // and timestamps): the next song's window is then what the engine will play, sample
+              // for sample.
+              fun window(cache: androidx.media3.datasource.cache.Cache, key: String, from: Long, lengthMs: Long) =
+                echo.music.iad1tya.playback.mix.IncomingDecoder.window(
+                  { echo.music.iad1tya.playback.audio.CacheMediaDataSource(cache, key) },
+                  from, lengthMs, MIX_ALIGN_RATE, cancelled,
+                )
               val oFrom = (t.triggerMs - 2_000).coerceAtLeast(0)
               val iFrom = (t.incomingStartMs - 1_000).coerceAtLeast(0)
-              val ow =
-                echo.music.iad1tya.playback.audio.CacheMediaDataSource(outCache, mixCacheKey(plan.currentId)).use {
-                  echo.music.iad1tya.playback.audio.BeatAnalyzer.decodeWindow(it, oFrom, t.overlapMs + 3_000)
+              val ow = window(outCache, outKey, oFrom, t.overlapMs + 3_000)
+              val iw = window(nextCache, nextKey, iFrom, (t.overlapMs * t.incomingSpeed).toLong() + 2_000)
+              val lag =
+                if (ow == null || iw == null) {
+                  null
+                } else {
+                  echo.music.iad1tya.playback.mix.MixAlign.lagMs(
+                    tracker,
+                    ow, oFrom.toDouble(),
+                    iw, iFrom.toDouble(),
+                    t.triggerMs.toDouble(), t.incomingStartMs.toDouble(), t.incomingSpeed.toDouble(),
+                    t.overlapMs.toDouble(), t.overlapMs * t.beatFraction.toDouble(),
+                  )
                 }
-              val iw =
-                echo.music.iad1tya.playback.audio.CacheMediaDataSource(nextCache, mixCacheKey(plan.nextId)).use {
-                  echo.music.iad1tya.playback.audio.BeatAnalyzer.decodeWindow(it, iFrom, (t.overlapMs * t.incomingSpeed).toLong() + 2_000)
+              // The outgoing song is not played by that decoder but by the player: what the player
+              // handed the mix over the last seconds, against the same seconds decoded here, says how
+              // far apart the two label the same sample. Measured on every blend, on this song.
+              val shift =
+                lag?.let {
+                  sink.recentPlayed(MIX_PLAYED_REFERENCE_S)?.let { (played, playedFrom) ->
+                    val from = kotlin.math.floor(playedFrom).toLong()
+                    window(outCache, outKey, from, played.durationMs + 1)?.let { decoded ->
+                      echo.music.iad1tya.playback.mix.MixAlign.fineMs(
+                        played, playedFrom, playedFrom + 200.0,
+                        decoded, from.toDouble(), playedFrom + 200.0,
+                        1.0, played.durationMs - 400.0, MIX_PLAYED_SHIFT_MAX_MS, lowPassHz = 4_000.0,
+                      )
+                    }
+                  }
                 }
-              if (ow == null || iw == null) {
-                null
-              } else {
-                echo.music.iad1tya.playback.mix.MixAlign.lagMs(
-                  tracker,
-                  ow.first, ow.second.toDouble(),
-                  iw.first, iw.second.toDouble(),
-                  t.triggerMs.toDouble(), t.incomingStartMs.toDouble(), t.incomingSpeed.toDouble(),
-                  t.overlapMs.toDouble(), t.overlapMs * t.beatFraction.toDouble(),
-                )
-              }
+              lag?.let { it to shift }
             }
             .getOrNull()
         }
@@ -6684,13 +6719,22 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       }
       automixLog(
         "mix: beats in the blend (${tookMs} ms): the next song's fall " +
-          (result?.let { "$it — applied" } ?: "not measured (too few beats or kicks to tell)"),
+          (result?.let { (lag, shift) ->
+            "$lag; the player plays the song " +
+              (shift?.let { "%+.1f ms from its decode".format(it) } ?: "at an unmeasured offset from its decode")
+          } ?: "not measured (too few beats or kicks to tell)"),
       )
       if (result != null) {
-        // The measured offset plus what the blend checks learned the measuring misses on this phone.
-        val bias = mixBias()
-        val lag = result.lagMs + bias
+        val (measured, shift) = result
+        // The decoded outgoing song's beats moved to where the player plays them (the decode labels
+        // the same sample [shift] ms later than the player: its beats fall that much earlier).
+        // Without that measure, what the blend checks learned stands in for it. The checks keep a
+        // small trim on top of a measured shift too: whatever is left is learned away.
+        val direct = shift != null
+        val bias = mixBias(direct)
+        val lag = measured.lagMs + (shift ?: 0.0) + bias
         alignedBiasMs = bias
+        alignedDirect = direct
         if (kotlin.math.abs(lag) >= 1.0) {
           // Never before the song's start: there the grid's earlier part is gone and the whole blend
           // would sit that much off (it happened: an entry at 16 ms moved to -104 ms).
@@ -6698,7 +6742,9 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           plan = plan.copy(transition = t.copy(incomingStartMs = shifted))
           automixLog(
             "mix: the next song enters at $shifted ms (its grid said ${t.incomingStartMs} ms; " +
-              "measured %.1f, calibration %+.1f ms)".format(result.lagMs, bias),
+              "beats %.1f, player %s, calibration %+.1f ms)".format(
+                measured.lagMs, shift?.let { "%+.1f".format(it) } ?: "unmeasured", bias,
+              ),
           )
         }
       }
@@ -6865,7 +6911,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       if (check != null) {
         val checked = plan
         val applied = alignedBiasMs
-        scope.launch(Dispatchers.Default) { logBlendCheck(checked, check, applied) }
+        val direct = alignedDirect
+        scope.launch(Dispatchers.Default) { logBlendCheck(checked, check, applied, direct) }
       }
       // Plan the next transition once this one is over (scheduling waits while a mix runs).
       val self = mixJob
@@ -8145,6 +8192,16 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   /** The calibration's bounds, and the largest residual still taken as one. */
   private const val MIX_BIAS_LIMIT_MS = 150.0
   private const val MIX_BIAS_MAX_RESIDUAL_MS = 150.0
+
+  /** The trim on a measured player offset stays small: a big residual there is a wrong check. */
+  private const val MIX_TRIM_LIMIT_MS = 30.0
+
+  /** The rate the blend's alignment reads both songs at (Beat This!'s own). */
+  private const val MIX_ALIGN_RATE = 22_050
+
+  /** Seconds of the player's audio the outgoing song's offset is measured on, and its range. */
+  private const val MIX_PLAYED_REFERENCE_S = 8
+  private const val MIX_PLAYED_SHIFT_MAX_MS = 150.0
   /** Without its beats lined up, a blend longer than this drifts: it is not run (a short one holds). */
   private const val MIX_UNALIGNED_MAX_OVERLAP_MS = 16_000L
     /** Beats after the blend over which the engine brings the next song back to its own tempo. */
