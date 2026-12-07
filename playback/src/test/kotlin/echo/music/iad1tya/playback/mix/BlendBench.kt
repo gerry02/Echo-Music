@@ -69,6 +69,7 @@ class BlendBench {
     log("blend bench: ${pairs.size} pairs")
 
     val segAll = ArrayList<Double>()
+    val verifyAll = ArrayList<Double>()
     val kickAll = ArrayList<Double>()
     val trackerAll = ArrayList<Double>()
     val perPairMax = ArrayList<Double>()
@@ -92,6 +93,9 @@ class BlendBench {
           log("$tag: analysis failed")
           continue
         }
+        val lastOut = ra.lastVocalMs?.let { "%.1f s before its end".format((aMs - it) / 1000.0) } ?: "-"
+        val firstIn = rb.firstVocalMs?.let { "%.1f s".format(it / 1000.0) } ?: "-"
+        log("$tag: voice, outgoing ${voice(a, aMs)}; next ${voice(b, bMs)}; last line out $lastOut, first line next $firstIn")
         val plan =
           AutomixPlanner.plan(track(ra, aMs, sectionsOf(a, ra)), track(rb, bMs, sectionsOf(b, rb)), positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
         if (plan == null) {
@@ -141,6 +145,7 @@ class BlendBench {
         trackerAll += trk
         val mx = (seg.maxOrNull() ?: 0.0)
         perPairMax += mx
+        verifyAll += r.residualsMs.map { abs(it) }
         log(
           "$tag: ${r.report}\n      measured: %d segments p50 %.1f p95 %.1f max %.1f ms | Beat This! %d beats p50 %.1f p95 %.1f max %.1f ms".format(
             seg.size, BlendRenderer.percentile(seg, 0.5), BlendRenderer.percentile(seg, 0.95), mx,
@@ -185,6 +190,11 @@ class BlendBench {
     log(
       "beat error, kick attack beat by beat (${kickAll.size} beats): p50 %.1f p95 %.1f max %.1f ms".format(
         BlendRenderer.percentile(kickAll, 0.5), BlendRenderer.percentile(kickAll, 0.95), kickAll.maxOrNull() ?: 0.0,
+      ),
+    )
+    log(
+      "beat error, the renderer's own check (beat tracker on the render, 8-beat means, ${verifyAll.size} segments): p50 %.1f p95 %.1f max %.1f ms".format(
+        BlendRenderer.percentile(verifyAll, 0.5), BlendRenderer.percentile(verifyAll, 0.95), verifyAll.maxOrNull() ?: 0.0,
       ),
     )
     log("incoming songs stretched or tempo-ramped: 0 (always 1.0x); outgoing songs stretched: $outStretched of $synced")
@@ -286,6 +296,16 @@ class BlendBench {
       s = e
     }
     return res
+  }
+
+  /** Silero on the last 30 s: how much of it has a voice, and its ranges of 1.5 s or more. */
+  private fun voice(x: FloatArray, durMs: Long): String {
+    val frames = x.size / 2
+    val from = ((durMs - 30_000).coerceAtLeast(0) * rate / 1000).toInt()
+    val m = MonoPcm(FloatArray(frames - from) { (x[(from + it) * 2] + x[(from + it) * 2 + 1]) / 2 }, rate)
+    val v = silero.vocals(m)
+    val cover = v.sumOf { it.last - it.first } / 300.0
+    return "%.0f %% of its last 30 s, %d ranges, %d of 1.5 s+".format(cover, v.size, v.count { it.last - it.first >= 1_500 })
   }
 
   private fun slice(x: FloatArray, fromMs: Long, lenMs: Long): FloatArray {

@@ -680,6 +680,10 @@ object AutomixPlanner {
   }
 
   /** Set by [plan] for the call (the planner is single-threaded per call; see [plan]'s stems). */
+  /** The windows the voices are read in: the first 20 s and the last 30 s of a song. */
+  private const val HEAD_WINDOW_MS = 20_000L
+  private const val TAIL_WINDOW_MS = 30_000L
+
   @Volatile private var withStems = false
 
   /**
@@ -1092,7 +1096,9 @@ object AutomixPlanner {
         hotStart -> from + floor((limit - from) / (32 * beat)).coerceAtLeast(1.0) * 32 * beat
         else -> from + beats * beat
       }
-    val firstLine = incoming.firstVocalMs?.toDouble()
+    // A voice the analysis found (in the first 20 s it reads); none there is given as the window's
+    // end, which is no line at all.
+    val firstLine = incoming.firstVocalMs?.takeIf { it < HEAD_WINDOW_MS - 100 }?.toDouble()
     val outSingsAt = { t: Double -> out.lastVocalMs?.let { it >= t } == true }
     if (firstLine != null && firstLine < landing - inPeriod) {
       // Where the next song's first line lands in the outgoing song's time.
@@ -1105,9 +1111,36 @@ object AutomixPlanner {
         note = "$note, its first line after the outgoing one's"
       }
     }
+    // Nor the next song under the outgoing one's chorus: it comes in only once the outgoing song's
+    // last line has ended, the blend shortened (by 8 beats at a time) to what is left of the phrase
+    // after it. A song that sings to the end of its last phrase gets no blend here (an echo out on
+    // the phrase instead). A 16-beat blend started halfway through the last chorus.
+    // Likewise a last line only inside the last 30 s it reads (none there is given as its start).
+    out.lastVocalMs?.takeIf { it > out.durationMs - TAIL_WINDOW_MS + 100 }?.toDouble()?.let { lastLine ->
+      if (lastLine > endAt - beats * beat + beat / 2) {
+        val room = ((endAt - lastLine) / beat).toInt() / 8 * 8
+        if (room < 8) {
+          // It sings to the end of the phrase: a cut on the phrase boundary, the chorus's end straight
+          // into the next song's first line (or drop), where the blend would have landed (a line or
+          // an ad-lib after it in the outro is left out).
+          return Plan(
+            style = Style.CUT,
+            triggerMs = endAt.roundToLong(),
+            incomingStartMs = landing.roundToLong().coerceAtLeast(0L),
+            overlapMs = beat.roundToLong(),
+            beatFraction = 1f,
+            bassSwapAt = 0f,
+            filters = true,
+            reason = "cut on the phrase $note, the outgoing song singing to its end",
+          )
+        }
+        beats = minOf(beats, room)
+        note = "$note, after the outgoing song's last line"
+      }
+    }
     if (beats * beat < minMs) return null
     val start = landing - beats * inPeriod
-    if (!alignEnd && !hotStart && landing != dropAt) {
+    if (!alignEnd && !hotStart) {
       // The blend shortened: it still ends where the outgoing phrase does.
       from = endAt - beats * beat
     }

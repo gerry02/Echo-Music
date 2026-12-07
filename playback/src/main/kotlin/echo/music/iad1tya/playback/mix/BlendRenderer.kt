@@ -107,6 +107,8 @@ object BlendRenderer {
   private const val HOP_MS = 0.5
   /** How much sharper than its average a song's folded kick must be to lock a grid on. */
   private const val MIN_SHARPNESS = 2.5
+  /** How far the stretched outgoing song may beat from the next one's period (~10 ms over 16 beats). */
+  private const val MAX_GRID_MISMATCH = 0.001
 
 
   /** How much of the outgoing song the caller decodes, from [AutomixPlanner.Plan.triggerMs] - [PRE_MS]. */
@@ -144,8 +146,10 @@ object BlendRenderer {
       val incSpan = plan.overlapMs * maxOf(1f, plan.incomingSpeed) * (1 + MAX_STRETCH)
       outBeats = beats(tracker, outMono, outStartMs, plan.triggerMs - 4_000.0, plan.triggerMs + plan.overlapMs + 1_000.0)
       incBeats = beats(tracker, incMono, incStartMs, plan.incomingStartMs - 1_000.0, plan.incomingStartMs + incSpan + 1_000.0)
-      outFit = fit(outBeats)
-      incFit = fit(incBeats)
+      // The tempo itself comes from the grids (folded onsets); here only roughly, so beats a little
+      // uneven (a fill, a beat the network doubled) still give it by their median spacing.
+      outFit = fit(outBeats) ?: roughFit(outBeats)
+      incFit = fit(incBeats) ?: roughFit(incBeats)
     }
     if (tracker != null) {
       fun info(b: DoubleArray, f: Fit?) =
@@ -250,8 +254,14 @@ object BlendRenderer {
     var tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
     var tl22 = mono(tl, rate)
     // The stretch as it came out: the outgoing grid on the rendered song should beat at the next one's.
+    // Read again on the render it must beat at the next song's period: where it does not, one of the
+    // two grids was read wrong (a song with no clear kick), and the blend would drift apart.
     grid(tl22, 0.0, kTMs, kTMs + lMs, gIn.period, outBeats.map { kTMs + (it - tMs) / r }.toDoubleArray())?.let {
+      val off = it.period / gIn.period - 1
       log("stretched outgoing grid: %.3f ms (wanted %.3f, %.1fx sharp)".format(it.period, gIn.period, it.sharpness))
+      if (abs(off) > MAX_GRID_MISMATCH) {
+        return null to "the stretched song beats %.2f %% off the next one's grid".format(off * 100)
+      }
     }
 
     var residuals = DoubleArray(0)
@@ -325,14 +335,16 @@ object BlendRenderer {
         .filter { it >= kTMs && it <= kTMs + lMs }
         .mapNotNull { x -> rendered.minByOrNull { abs(it - x) }?.takeIf { abs(it - x) < beatMs / 4 }?.let { (x - kTMs) to (x - it) } }
     if (pairs.size < 8) return null
-    val seg = 4 * beatMs
+    // Eight beats a mean: one beat of the tracker is ~10 ms off, eight ~3.5. The grid is a straight
+    // line through the blend (the stretch is checked on its own), so nothing moves within eight beats.
+    val seg = 8 * beatMs
     val out =
       pairs
         .groupBy { (it.first / seg).toInt() }
         .values
         .filter { it.size >= 2 }
         .map { g -> g.map { it.first }.average() to g.map { it.second }.average() }
-    return if (out.size >= 2) "beat tracker, 4-beat means" to out else null
+    return if (out.size >= 2) "beat tracker, 8-beat means" to out else null
   }
 
   /** A song's beat grid: [period] ms, a beat at [beatMs] (song time), how sharp its kicks fold. */
@@ -347,16 +359,28 @@ object BlendRenderer {
     val from = maxOf(fromMs, startMs + 150.0)
     val to = minOf(toMs, startMs + mono.size * 1000.0 / ANALYSIS_RATE - 10.0)
     if (to - from < 8 * periodGuess) return null
-    val o = kickRise(mono, ANALYSIS_RATE, startMs, from, to - from) ?: return null
-    fun best(centre: Double, step: Double, n: Int): Pair<Double, Int> {
-      val i = (-n..n).maxByOrNull { sharpness(fold(o, centre * (1 + it * step))) }!!
-      return centre * (1 + i * step) to i
+    // The kick band first; where the kick is thin (rap, pop: the snare and the hats carry the beat),
+    // the whole band. Whichever folds sharper.
+    var p = 0.0
+    var prof = DoubleArray(0)
+    for (band in listOf(150.0, 8_000.0)) {
+      val o = kickRise(mono, ANALYSIS_RATE, startMs, from, to - from, band) ?: continue
+      fun best(centre: Double, step: Double, n: Int): Pair<Double, Int> {
+        val i = (-n..n).maxByOrNull { sharpness(fold(o, centre * (1 + it * step))) }!!
+        return centre * (1 + i * step) to i
+      }
+      // At the edge of the search the onsets fold no sharper there than anywhere: no tempo to trust.
+      val (coarse, ci) = best(periodGuess, 0.001, 10)
+      if (abs(ci) == 10) continue
+      val mid = best(coarse, 0.0001, 10).first
+      val fine = best(mid, 0.00002, 5).first
+      val f = fold(o, fine)
+      if (sharpness(f) > sharpness(prof)) {
+        p = fine
+        prof = f
+      }
     }
-    // At the edge of the search the kicks fold no sharper there than anywhere: no tempo to trust.
-    val (coarse, ci) = best(periodGuess, 0.0005, 10)
-    if (abs(ci) == 10) return null
-    val p = best(coarse, 0.00005, 10).first
-    val prof = fold(o, p)
+    if (prof.isEmpty()) return null
     // The phase: the beat tracker's beats averaged on that period (each ~10 ms off, a few ms over
     // twenty). Not the folded kick's steepest rise: two kicks are built differently (one's attack
     // above the kick band, another's loudest rise a bass note after it), and on such a pair the
@@ -381,14 +405,14 @@ object BlendRenderer {
    * The rises of [x]'s kick band (two-pole low pass at 150 Hz, energy over ~2 ms, its log) from
    * song time [fromMs] for [lenMs], on a [HOP_MS] grid; the filters run 100 ms ahead to settle.
    */
-  private fun kickRise(x: FloatArray, sr: Int, startMs: Double, fromMs: Double, lenMs: Double): DoubleArray? {
+  private fun kickRise(x: FloatArray, sr: Int, startMs: Double, fromMs: Double, lenMs: Double, lowPassHz: Double = 150.0): DoubleArray? {
     val first = ((fromMs - startMs) * sr / 1000).toInt()
     val perHop = HOP_MS * sr / 1000
     val hops = (lenMs / HOP_MS).toInt()
     val last = first + (hops * perHop).toInt() + 1
     if (first < 0 || last > x.size || hops < 200) return null
     val warmFrom = maxOf(0, first - sr / 10)
-    val w = 2 * Math.PI * 150.0 / sr
+    val w = 2 * Math.PI * minOf(lowPassHz, sr * 0.45) / sr
     val cw = kotlin.math.cos(w)
     val alpha = kotlin.math.sin(w) / (2 * 0.7071067811865476)
     val a0 = 1 + alpha
@@ -431,6 +455,7 @@ object BlendRenderer {
   }
 
   private fun sharpness(prof: DoubleArray): Double {
+    if (prof.isEmpty()) return 0.0
     val mean = prof.average()
     return if (mean <= 1e-12) 0.0 else prof.max() / mean
   }
@@ -467,8 +492,11 @@ object BlendRenderer {
   private fun echoCut(src: BlendSources, plan: AutomixPlanner.Plan, outSongEndMs: Long, why: String): RenderedBlend? {
     val rate = src.rate
     val beatMs = (plan.overlapMs * plan.beatFraction).toDouble().coerceIn(250.0, 1_500.0)
-    val landOutMs = plan.triggerMs + plan.bassSwapAt * plan.overlapMs
-    val landInMs = plan.incomingStartMs + plan.bassSwapAt * plan.overlapMs * plan.incomingSpeed
+    // Where the plan hands over: its swap, or the end of the blend when the next song's drop (or
+    // first line) lands there — the phrase boundary, not a bar before it in the middle of a chorus.
+    val at = if (plan.dropOnCue) 1f else plan.bassSwapAt
+    val landOutMs = plan.triggerMs + at * plan.overlapMs
+    val landInMs = plan.incomingStartMs + at * plan.overlapMs * plan.incomingSpeed
     var beatsAfter = 4
     while (beatsAfter > 1 && landOutMs + beatsAfter * beatMs + HANDOVER_SLACK_MS > outSongEndMs) beatsAfter--
     val e = (ms(landOutMs.roundToLong(), rate) - src.outStartFrame).toInt()
@@ -673,6 +701,14 @@ object BlendRenderer {
     if (keep.size < 8 || keep.size < beats.size * 0.7) return null
     if (rms > 25.0) return null
     return Fit(period, rms, keep.size)
+  }
+
+  /** A tempo from the median spacing alone (the grid will say whether it holds). */
+  private fun roughFit(beats: DoubleArray): Fit? {
+    if (beats.size < 12) return null
+    val p = median((1 until beats.size).map { beats[it] - beats[it - 1] })
+    if (p < 250.0 || p > 1_500.0) return null
+    return Fit(p, Double.NaN, beats.size)
   }
 
   /** The beats (song ms) between [fromMs] and [toMs], from Beat This! in 30 s pieces. */
