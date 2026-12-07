@@ -635,7 +635,8 @@ object BeatAnalyzer {
       windows.tail?.let { tail ->
         detector?.let { d ->
           runCatching { d.vocals(tail) }.getOrNull()?.let { v ->
-            v.lastOrNull { it.last - it.first >= 1_000 }?.last?.plus(windows.tailStartMs) ?: windows.tailStartMs
+            // Like the first line: a shout or a sample of a second (a techno vocal chop) is not a verse.
+            v.lastOrNull { it.last - it.first >= 1_500 }?.last?.plus(windows.tailStartMs) ?: windows.tailStartMs
           }
         }
       }

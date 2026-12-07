@@ -235,23 +235,34 @@ object BlendRenderer {
     val gOut = grid(outMono, src.outStartFrame * 1000.0 / rate, tMs - 8_000, tMs + lMs * r + 500, outFit.period, outBeats)
     val gIn = grid(incMono, incStartMs, sMs - 500, sMs + lMs + 500, pIn, if (m == 1.0) incBeats else incBeats.filterIndexed { i, _ -> m < 1 || i % 2 == 0 }.toDoubleArray())
     log(
-      "grids: outgoing " + (gOut?.let { "%.3f ms (%.1fx sharp)".format(it.period, it.sharpness) } ?: "none") +
-        ", next " + (gIn?.let { "%.3f ms (%.1fx sharp)".format(it.period, it.sharpness) } ?: "none"),
+      "grids: outgoing " + (gOut?.let { "%.3f ms (%.1fx sharp, kick %+.0f ms from the tracker's beat, tracker agree %.2f)".format(it.period, it.sharpness, it.kickAfterBeatMs, it.agree) } ?: "none") +
+        ", next " + (gIn?.let { "%.3f ms (%.1fx sharp, kick %+.0f ms from the tracker's beat, tracker agree %.2f)".format(it.period, it.sharpness, it.kickAfterBeatMs, it.agree) } ?: "none"),
     )
     if (gOut == null || gIn == null || gOut.sharpness < MIN_SHARPNESS || gIn.sharpness < MIN_SHARPNESS) {
       return null to "no steady kick to lock the two grids on"
     }
     r = gOut.period / gIn.period
     if (abs(r - 1) > MAX_STRETCH) return null to "tempos %.1f %% apart (over %.0f %%)".format(abs(r - 1) * 100, MAX_STRETCH * 100)
+    // The phase is the beat tracker's, not the folded low band's steepest rise: on a rolling bass
+    // ("Rampage") that rise is the off-beat bass note, half a beat from the kick, and kick on "kick"
+    // put the blends 20-50 ms further off by both independent measures (tried, Dec 2026).
+    val outPhase = gOut.beatMs
+    val inPhase = gIn.beatMs
     run {
       // The next song's grid beat nearest its start, where the beat tracker placed it; the outgoing
       // grid beat nearest that point: the next song moved onto it (less than half a beat).
-      val c = gIn.beatMs + ((sMs - gIn.beatMs) / gIn.period).roundToInt() * gIn.period
+      val c = inPhase + ((sMs - inPhase) / gIn.period).roundToInt() * gIn.period
       val x = incIndex(c, delta)
       val at = tMs + (x - kT) * r * 1000.0 / rate
-      val b = gOut.beatMs + ((at - gOut.beatMs) / gOut.period).roundToInt() * gOut.period
+      val b = outPhase + ((at - outPhase) / gOut.period).roundToInt() * gOut.period
       val y = kT + (b - tMs) / r * rate / 1000.0
       delta += y - x
+    }
+    // The grids only refine where the tracker put the next song (a few ms). Moved by more than a
+    // quarter beat, the two did not agree on which pulse is the beat: not blended then.
+    val shiftMs = (delta - planned) * 1000.0 / rate
+    if (abs(shiftMs) > gIn.period / 4) {
+      return null to "the kick grids moved the next song %+.0f ms from the beat tracker (over a quarter beat)".format(shiftMs)
     }
     var tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
     var tl22 = mono(tl, rate)
@@ -298,7 +309,10 @@ object BlendRenderer {
           ?: return null to "too few beats in the render to check"
       residuals = check.second.map { it.second }.toDoubleArray()
       how = check.first
-      val p95 = percentile(residuals.map { abs(it) }, 0.95)
+      // On a long blend (six segments or more) one segment may be the tracker's miss (a fill, a
+      // break bar): the p95 is read without the worst one, which must still stay under the max.
+      val sortedAbs = residuals.map { abs(it) }.sorted()
+      val p95 = percentile(if (sortedAbs.size >= 6) sortedAbs.dropLast(1) else sortedAbs, 0.95)
       val max = residuals.maxOf { abs(it) }
       val (a, b) = line(check.second)
       val tMid = check.second.map { it.first }.average()
@@ -339,6 +353,12 @@ object BlendRenderer {
     }
     if (!accepted) {
       return null to "beats still %.1f ms apart (p95) after $TRIES tries".format(percentile(residuals.map { abs(it) }, 0.95))
+    }
+    // Grids and check together only refine where the tracker put it (a few ms): moved over a quarter
+    // beat, they chased another pulse ("The Portal" into "Rampage", 152 ms, heard off).
+    val movedMs = (delta - planned) * 1000.0 / rate
+    if (abs(movedMs) > gIn.period / 4) {
+      return null to "the next song moved %+.0f ms from where the beat tracker put it (over a quarter beat)".format(movedMs)
     }
     val incOffset = (kT - sFrame + delta).roundToLong()
     val curves = { p: Float -> AutomixPlanner.mixAt(plan, p) }
@@ -384,7 +404,19 @@ object BlendRenderer {
   }
 
   /** A song's beat grid: [period] ms, a beat at [beatMs] (song time), how sharp its kicks fold. */
-  class Grid(val period: Double, val beatMs: Double, val sharpness: Double)
+  class Grid(
+    val period: Double,
+    val beatMs: Double,
+    val sharpness: Double,
+    /** Where the folded kick's attack falls (song time). */
+    val kickMs: Double = beatMs,
+    /** How well the beat tracker's beats agree on [beatMs]: 1, all of them on it. */
+    val agree: Double = 1.0,
+  ) {
+    /** The kick's attack after the tracker's beat (ms, within half a beat either way). */
+    val kickAfterBeatMs: Double
+      get() = ((kickMs - beatMs) % period + 1.5 * period) % period - period / 2
+  }
 
   /**
    * The grid of [mono] (analysis rate, starting at song time [startMs]) between [fromMs] and [toMs]:
@@ -423,18 +455,19 @@ object BlendRenderer {
     // rises sat 40 ms from where the beats are heard.
     val inWindow = beats.filter { it >= from && it <= to }
     if (inWindow.size < 8) return null
-    val near =
-      run {
-        var sx = 0.0
-        var sy = 0.0
-        for (t in inWindow) {
-          val ang = 2 * Math.PI * ((t - from) % p) / p
-          sx += kotlin.math.cos(ang)
-          sy += kotlin.math.sin(ang)
-        }
-        ((kotlin.math.atan2(sy, sx) / (2 * Math.PI) * p) + p) % p
-      }
-    return Grid(p, from + near, sharpness(prof))
+    var sx = 0.0
+    var sy = 0.0
+    for (t in inWindow) {
+      val ang = 2 * Math.PI * ((t - from) % p) / p
+      sx += kotlin.math.cos(ang)
+      sy += kotlin.math.sin(ang)
+    }
+    val near = ((kotlin.math.atan2(sy, sx) / (2 * Math.PI) * p) + p) % p
+    // How well the tracker's beats agree on that phase (1: all on it).
+    val agree = kotlin.math.sqrt(sx * sx + sy * sy) / inWindow.size
+    // The folded kick's attack: where its rise is steepest.
+    val kick = prof.indices.maxByOrNull { prof[it] }!! * p / prof.size
+    return Grid(p, from + near, sharpness(prof), from + kick, agree)
   }
 
   /**
