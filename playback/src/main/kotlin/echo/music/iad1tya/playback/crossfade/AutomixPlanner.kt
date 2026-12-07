@@ -226,7 +226,23 @@ object AutomixPlanner {
     val flavour: Flavour = Flavour.NONE,
     /** The club blend's curves (see clubBlend). */
     val club: Boolean = false,
+    /** The DJ effect over an automatic transition (see pickFx). */
+    val fx: Fx = Fx.NONE,
   )
+
+  /** DJ effects over an automatic transition, for variety. */
+  enum class Fx {
+    /** Just the blend (the bass swap). */
+    NONE,
+    /** High-pass sweeps: the next song opens up, the outgoing one thins out. */
+    FILTER,
+    /** The outgoing song goes dark under a low-pass. */
+    DUB,
+    /** The outgoing song's last beats into a beat-synced echo. */
+    ECHO,
+    /** The outgoing song slows to a stop like a turntable. */
+    TAPE_STOP,
+  }
 
   /**
    * Smart Crossmix's manual styles (the names of its settings), rendered by this engine on the
@@ -389,7 +405,7 @@ object AutomixPlanner {
       val room = if (out.hasBeat) out.periodMs * 4 else MIN_BLEND_ROOM_MS.toDouble()
       if (placed.triggerMs - positionMs < maxOf(room, MIN_BLEND_ROOM_MS.toDouble())) return null
     }
-    return placed
+    return placed.copy(fx = pickFx(placed, out, incoming))
   }
 
   private fun place(
@@ -1126,13 +1142,46 @@ object AutomixPlanner {
     val swap = plan.bassSwapAt
     val beat = plan.beatFraction
     val s = smoothstep(ramp(p, swap - beat / 2, swap + beat / 2))
-    return Mix(
+    val base = Mix(
       outGain = kotlin.math.cos(PI / 2 * ramp(p, swap, 1f)).toFloat(),
       inGain = sin(PI / 2 * ramp(p, 0f, swap)).toFloat(),
       outBassCut = s,
       inBassCut = 1f - s,
     )
+    // The effect over it; the basslines swap the same way whichever it is.
+    return when (plan.fx) {
+      // The next song opens from thin over the first half; the outgoing one thins out under a
+      // rising high-pass over the second.
+      Fx.FILTER -> base.copy(
+        inHighPass = 0.5f * (1f - smoothstep(ramp(p, 0f, swap))),
+        outHighPass = 0.8f * smoothstep(ramp(p, swap, 1f)),
+      )
+      // The outgoing song goes dark under a falling low-pass after the swap; the next one comes in
+      // with its highs held back.
+      Fx.DUB -> base.copy(
+        inHighCut = 0.4f * (1f - smoothstep(ramp(p, 0f, swap))),
+        outLowPass = 0.85f * smoothstep(ramp(p, swap, 1f)),
+      )
+      // The outgoing song's last bar into a beat-synced echo, ringing over the next one.
+      Fx.ECHO -> base.copy(outEcho = if (p >= 1f - 4 * beat) 0.8f else 0f)
+      else -> base
+    }
   }
+
+  /**
+   * The effect of an automatic transition: varied from one pair to the next (the same pair always
+   * gets the same one), among those that suit it. Manual styles keep their own.
+   */
+  private fun pickFx(plan: Plan, out: Track, incoming: Track?): Fx {
+    if (plan.flavour != Flavour.NONE) return Fx.NONE
+    val pool = if (plan.club) CLUB_FX else EXIT_FX
+    // Seeded by the pair: the same two songs, the same effect; spread evenly over pairs.
+    return pool[kotlin.random.Random(out.durationMs * 1_000_003L + (incoming?.durationMs ?: 0L)).nextInt(pool.size)]
+  }
+
+  /** The effects of a club blend, and of an exit on the one (an echo out, or a blend not synced). */
+  private val CLUB_FX = listOf(Fx.NONE, Fx.FILTER, Fx.DUB, Fx.ECHO)
+  private val EXIT_FX = listOf(Fx.ECHO, Fx.TAPE_STOP, Fx.FILTER)
 
   /**
    * The next song's build under the outgoing song from [fromMs] (a phrase start), its drop landing

@@ -363,13 +363,13 @@ object BlendRenderer {
     val incOffset = (kT - sFrame + delta).roundToLong()
     val curves = { p: Float -> AutomixPlanner.mixAt(plan, p) }
     val echoFrames =
-      if (plan.style == AutomixPlanner.Style.ECHO_OUT || plan.flavour == AutomixPlanner.Flavour.ECHO_FADE) (pIn * rate / 1000 / 2).toInt() else 0
+      if (plan.style == AutomixPlanner.Style.ECHO_OUT || plan.flavour == AutomixPlanner.Flavour.ECHO_FADE || plan.fx == AutomixPlanner.Fx.ECHO) (pIn * rate / 1000 / 2).toInt() else 0
     val sorted = residuals.map { abs(it) }
     val report =
       "synced on the decoded audio: outgoing x%.4f, next song x1.0000; placed by the beat tracker, then %+.1f ms onto the kick grids; $beats beats; %d segments ($how): p50 %.1f p95 %.1f max %.1f ms".format(
         r, (delta - planned) * 1000.0 / rate,
         residuals.size, percentile(sorted, 0.5), percentile(sorted, 0.95), sorted.maxOrNull() ?: 0.0,
-      )
+      ) + "; fx ${plan.fx.name.lowercase()}"
     return mix(src, plan, tl, kT, lFrames, incOffset, curves, echoFrames, synced = true, stretch = r, residuals = residuals, beatMs = pIn, report = report) to report
   }
 
@@ -582,8 +582,15 @@ object BlendRenderer {
     if (ms(landInMs.roundToLong(), rate) < src.incStartFrame) return null
     val one = 1f / (lead + beatsAfter)
     val land = lead * one
+    // The exit's effect (the planner varies it): the echo, a turntable stop on the last beat, or a
+    // high-pass sweep with no repeats. The next song lands the same way with each.
+    val fx = when (plan.fx) {
+      AutomixPlanner.Fx.TAPE_STOP -> AutomixPlanner.Fx.TAPE_STOP
+      AutomixPlanner.Fx.FILTER -> AutomixPlanner.Fx.FILTER
+      else -> AutomixPlanner.Fx.ECHO
+    }
     val curves = { p: Float ->
-      AutomixPlanner.Mix(
+      val m = AutomixPlanner.Mix(
         outGain = 1f - smoothstep(ramp(p, land - 0.5f * one, land + one)),
         inGain = smoothstep(ramp(p, land - 2 * one, land)),
         outEcho = if (p >= land - one && p <= land) 0.8f else 0f,
@@ -592,9 +599,26 @@ object BlendRenderer {
         inBassCut = 1f - smoothstep(ramp(p, land - 0.1f * one, land + 0.15f * one)),
         inHighPass = 0.5f * (1f - smoothstep(ramp(p, land - 2 * one, land))),
       )
+      when (fx) {
+        AutomixPlanner.Fx.TAPE_STOP -> m.copy(
+          outEcho = 0f,
+          outHighPass = 0f,
+          outTapeRate = 1f - smoothstep(ramp(p, land - one, land)),
+          outGain = 1f - smoothstep(ramp(p, land - 0.2f * one, land + 0.3f * one)),
+        )
+        AutomixPlanner.Fx.FILTER -> m.copy(
+          outEcho = 0f,
+          outHighPass = 0.9f * smoothstep(ramp(p, land - 2 * one, land)),
+          outGain = 1f - smoothstep(ramp(p, land - 0.3f * one, land + 0.5f * one)),
+        )
+        else -> m
+      }
     }
     val tl = outgoingTimeline(src, start, 1.0, lFrames + 3 * rate)
-    return mix(src, plan, tl, start, lFrames, incOffset, curves, b / 2, synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = why)
+    return mix(
+      src, plan, tl, start, lFrames, incOffset, curves, if (fx == AutomixPlanner.Fx.ECHO) b / 2 else 0,
+      synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = "$why, ${fx.name.lowercase().replace('_', ' ')}",
+    )
   }
 
   /** The plan's own curves, each song at its own tempo (a cut, a fade between beatless songs). */
