@@ -1119,21 +1119,9 @@ object AutomixPlanner {
     out.lastVocalMs?.takeIf { it > out.durationMs - TAIL_WINDOW_MS + 100 }?.toDouble()?.let { lastLine ->
       if (lastLine > endAt - beats * beat + beat / 2) {
         val room = ((endAt - lastLine) / beat).toInt() / 8 * 8
-        if (room < 8) {
-          // It sings to the end of the phrase: a cut on the phrase boundary, the chorus's end straight
-          // into the next song's first line (or drop), where the blend would have landed (a line or
-          // an ad-lib after it in the outro is left out).
-          return Plan(
-            style = Style.CUT,
-            triggerMs = endAt.roundToLong(),
-            incomingStartMs = landing.roundToLong().coerceAtLeast(0L),
-            overlapMs = beat.roundToLong(),
-            beatFraction = 1f,
-            bassSwapAt = 0f,
-            filters = true,
-            reason = "cut on the phrase $note, the outgoing song singing to its end",
-          )
-        }
+        // It sings to the end of the phrase: no blend here (never a hard cut for a voice); the
+        // planner takes another point, or a longer filtered blend.
+        if (room < 8) return null
         beats = minOf(beats, room)
         note = "$note, after the outgoing song's last line"
       }

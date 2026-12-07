@@ -739,16 +739,6 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     automixEnabled = on
     analyzeUpcomingTracks()
     if (on) {
-      // A song that started before the Mix plays from its download or the addon's file: the mix
-      // (and its analysis) must use YouTube's encode, so the item is reloaded and the next song's
-      // grid is measured again on that stream.
-      if (reloadCurrentFromYouTubeForMix()) {
-        currentAutomixPair()?.let { pair ->
-          if (pair.nextId != pair.currentId) {
-            maybeAnalyzeBeat(pair.nextId, BeatAnalysisPriority.IMMEDIATE, force = true)
-          }
-        }
-      }
       prepareAutomixForCurrentPair()
       scheduleCrossfade()
     } else {
@@ -760,47 +750,14 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     }
   }
 
-  /**
-   * A Mix plays YouTube's encode: a current song whose stream came from the download or the addon
-   * is replaced in the queue by the same item under a new address, so the player builds a new
-   * reader from YouTube at once (the same way [fallBackToYouTube] does it, without making the
-   * addon look broken afterwards). The transition out of this song is not mixed (its beat grid
-   * was measured on another encode): the next one is.
-   */
-  private fun reloadCurrentFromYouTubeForMix(): Boolean {
-    if (!playerInitialized.value) return false
-    val index = player.currentMediaItemIndex
-    if (index == C.INDEX_UNSET) return false
-    val item = runCatching { player.getMediaItemAt(index) }.getOrNull() ?: return false
-    val mediaId = item.mediaId
-    if (!hasYouTubeFallback(mediaId)) return false
-    val downloaded =
-      runCatching { downloadCache.getCachedSpans(mediaId).isNotEmpty() }.getOrDefault(false)
-    // A song already playing YouTube's stream needs nothing.
-    if (!downloaded && !isPlayingFromAddon(mediaId)) return false
-    val uri = item.localConfiguration?.uri ?: return false
-    val position = player.currentPosition
-    val reloaded =
-      item.buildUpon()
-        .setUri(
-          uri.toString().replace(Regex("[?&]echo_reload=\\d+"), "").let { base ->
-            base + (if ('?' in base) "&" else "?") + "echo_reload=${System.currentTimeMillis()}"
-          }
-        )
-        .build()
-    mixSkippedFor = mediaId
-    reloadingMediaId = mediaId
-    player.replaceMediaItem(index, reloaded)
-    player.seekTo(index, position)
-    if (player.playbackState == Player.STATE_IDLE) player.prepare()
-    automixLog(
-      "mix: $mediaId reloaded from YouTube (it was playing a download/lossless file): " +
-        "this transition is a plain crossfade, the next one is mixed",
-    )
-    automixDebugInfo.value =
-      automixDebugInfo.value?.copy(status = "reloaded from YouTube: this transition is not mixed")
-    return true
-  }
+  /** A transition's render, kept (by its mix point) so a re-plan can pick it up. */
+  private class BlendRenderJob(
+    val key: String,
+    val job: kotlinx.coroutines.Deferred<echo.music.iad1tya.playback.mix.RenderedBlend?>,
+    val startedAt: Long,
+  )
+
+  @Volatile private var blendRender: BlendRenderJob? = null
 
   /** The next song being decoded for the mix running now. */
   private var mixDecoder: echo.music.iad1tya.playback.mix.IncomingDecoder? = null
@@ -903,36 +860,15 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
    * the next songs fail too), and not for a song whose addon stream just failed.
    */
   /**
-   * With the mix on, songs play from YouTube: the beat grid is measured on that encode, and the
-   * mixer decodes what the player plays, so both are the same audio (a lossless file is often
-   * another master, with its beats elsewhere). Songs that only exist on an addon still use it.
+   * With the mix on, no lossless stream from an addon: a FLAC is too heavy to prefetch for the
+   * render in time (whole transitions were lost waiting for it). Songs only an addon has still use
+   * it; a song already playing keeps its source (the render reads whatever the player plays).
    */
-  private fun mixWantsYouTube(mediaId: String): Boolean =
-    (automixEnabled || mixStartPending != null) &&
-      !mediaId.startsWith("addon_") &&
-      !mediaId.startsWith("navidrome_") &&
-      !mediaId.startsWith("jellyfin_") &&
-      !mediaId.isLocalMediaId()
-
-  /**
-   * Whether the mix must play [mediaId] from YouTube. A download is stored in its cache under the
-   * media id and is served there even when the resolver answers YouTube's URL, so the mix also
-   * needs a cache key of its own (see [mixCacheKey]) — otherwise a downloaded FLAC is heard in the
-   * blend whatever the resolver says. Offline the download is all there is: it is used.
-   */
-  private fun mixForcesYouTube(mediaId: String): Boolean =
-    mixWantsYouTube(mediaId) && isNetworkConnected.value
-
-  /**
-   * The key [mediaId] is read and written under: its own during a mix, so the downloaded file in
-   * the download cache can never stand in for YouTube's stream. The engine and the prefetcher use
-   * the same key.
-   */
-  private fun mixCacheKey(mediaId: String): String =
-    if (mixForcesYouTube(mediaId)) "${mediaId}_mix" else mediaId
+  private fun mixAvoidsLossless(mediaId: String): Boolean =
+    (automixEnabled || mixStartPending != null) && hasYouTubeFallback(mediaId)
 
   private fun addonAllowedFor(mediaId: String): Boolean {
-    if (mixWantsYouTube(mediaId)) return false
+    if (mixAvoidsLossless(mediaId)) return false
     if (isRateLimitedRecently()) return false
     val until = addonFallbackUntil[mediaId] ?: return true
     if (until > System.currentTimeMillis()) return false
@@ -3864,7 +3800,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     }
     val prevItem = trackedMediaItem
     if (mediaItem != null && mediaItem.mediaId == reloadingMediaId && prevItem?.mediaId == mediaItem.mediaId) {
-      // The same song reloaded from another source (YouTube's encode for a mix): keep its play
+      // The same song reloaded from another source (the addon failing over to YouTube): keep its play
       // tracking, only its reader changed.
       reloadingMediaId = null
       trackedMediaItem = mediaItem
@@ -5293,7 +5229,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           when {
             isDataSaver -> "data saver"
             !(preferExtensionAudio || lockedQuality.permitsAddons()) -> "quality $lockedQuality"
-            mixWantsYouTube(mediaId) -> "the mix is on for this source (it plays YouTube's encode)"
+            mixAvoidsLossless(mediaId) -> "the mix is on (lossless is too heavy to prefetch for it)"
             isRateLimitedRecently() -> "host paced us (429/503) less than 2 min ago"
             addonFallbackUntil.containsKey(mediaId) -> "its addon stream failed recently"
             System.currentTimeMillis() - lastAddonStallAtMs < ADDON_STALL_COOLDOWN_MS ->
@@ -5310,18 +5246,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           it.expiresAtMs > System.currentTimeMillis()
         }
 
-      // During a mix the song must play from YouTube, whatever is on the phone: a downloaded FLAC
-      // (or the addon's file) is another master, so its beats sit elsewhere than the analysed
-      // grid and the blend slides out of time — the mix "breaks" on every downloaded song. A
-      // download is stored in its cache under the media id and would be served there even when
-      // the resolver answers with YouTube's URL: the mix reads the song under a key of its own.
-      val forceMixYouTube = mixForcesYouTube(mediaId)
-      val outKey = mixCacheKey(mediaId)
-      fun out(spec: androidx.media3.datasource.DataSpec): androidx.media3.datasource.DataSpec =
-        if (forceMixYouTube) spec.buildUpon().setKey(outKey).build() else spec
-
       if (!shouldBypassCache) {
-        if (isFullyDownloaded && !forceMixYouTube) {
+        if (isFullyDownloaded) {
           if (hasEnabledAddons) {
             android.util.Log.i(
               "ExtensionManager",
@@ -5350,16 +5276,16 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
             )
           ) {
             scope.launch(Dispatchers.IO) { recoverSong(mediaId, isOfflinePlayback = true) }
-            return@Factory out(cachedStream.resolve(dataSpec))
+            return@Factory cachedStream.resolve(dataSpec)
           }
 
           if (playerCache.isCached(mediaId, dataSpec.position, CHUNK_LENGTH)) {
             scope.launch(Dispatchers.IO) { recoverSong(mediaId, isOfflinePlayback = true) }
-            return@Factory out(cachedStream.resolve(dataSpec))
+            return@Factory cachedStream.resolve(dataSpec)
           }
 
           scope.launch(Dispatchers.IO) { recoverSong(mediaId, isOfflinePlayback = true) }
-          return@Factory out(cachedStream.resolve(dataSpec))
+          return@Factory cachedStream.resolve(dataSpec)
         }
       } else {
         Timber.tag("MusicService").i("BYPASSING CACHE for $mediaId due to quality change")
@@ -5713,7 +5639,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         if (targetCacheKey == mediaId && !isFullyDownloaded) {
           claimPlayerCache(mediaId, isAddonStream, dbFormat?.codecs, lockedQuality)
         }
-        return@Factory out(stream.resolve(dataSpec.buildUpon().setKey(targetCacheKey).build()))
+        return@Factory stream.resolve(dataSpec.buildUpon().setKey(targetCacheKey).build())
       }
     }
   }
@@ -6551,14 +6477,14 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     // ahead), the same stream (YouTube during a mix, a lossless file otherwise), under the same
     // key. Another stream of the same song can be another master, which would not join.
     val nextCache =
-      if (!mixWantsYouTube(plan.nextId) && downloadCache.getCachedSpans(plan.nextId).isNotEmpty()) {
+      if (downloadCache.getCachedSpans(plan.nextId).isNotEmpty()) {
         downloadCache
       } else {
         playerCache
       }
     var buffered =
       runCatching {
-          echo.music.iad1tya.playback.audio.CacheMediaDataSource(nextCache, mixCacheKey(plan.nextId)).use {
+          echo.music.iad1tya.playback.audio.CacheMediaDataSource(nextCache, plan.nextId).use {
             it.isUsable
           }
         }
@@ -6571,7 +6497,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       withTimeoutOrNull(MIX_PREPARE_TIMEOUT_MS) { prepareNextForMix(plan.nextId) }
       buffered =
         runCatching {
-            echo.music.iad1tya.playback.audio.CacheMediaDataSource(nextCache, mixCacheKey(plan.nextId)).use {
+            echo.music.iad1tya.playback.audio.CacheMediaDataSource(nextCache, plan.nextId).use {
               it.isUsable
             }
           }
@@ -6599,25 +6525,39 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       return
     }
     val outCache =
-      if (!mixWantsYouTube(plan.currentId) && downloadCache.getCachedSpans(plan.currentId).isNotEmpty()) downloadCache else playerCache
+      if (downloadCache.getCachedSpans(plan.currentId).isNotEmpty()) downloadCache else playerCache
     val songEndMs = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-    val renderStartedAt = android.os.SystemClock.elapsedRealtime()
+    // One render per transition: a re-plan that keeps the same mix point picks up the render
+    // already running (or done) instead of starting a second one beside it (two at once took 48 s
+    // and both missed the blend); a different mix point cancels the old one.
+    val renderKey = "${plan.currentId}>${plan.nextId}@${t.triggerMs}/${t.incomingStartMs}/${t.overlapMs}/${t.style}"
+    val previous = blendRender
+    val reused = previous != null && previous.key == renderKey && !previous.job.isCancelled
+    if (!reused) previous?.job?.cancel()
+    val renderStartedAt = if (reused) previous!!.startedAt else android.os.SystemClock.elapsedRealtime()
+    if (reused) automixLog("mix: the render of this transition is already under way, picked up")
     val rendering =
-      scope.async(analysisDispatcher) {
+      if (reused) previous!!.job else scope.async(analysisDispatcher) {
         runCatching {
             val cancelled = { !isActive }
             val outFrom = (t.triggerMs - echo.music.iad1tya.playback.mix.BlendRenderer.PRE_MS).coerceAtLeast(0)
             val incFrom = (t.incomingStartMs - echo.music.iad1tya.playback.mix.BlendRenderer.INCOMING_LEAD_MS).coerceAtLeast(0)
-            val outPcm =
-              echo.music.iad1tya.playback.mix.IncomingDecoder.stereo(
-                { echo.music.iad1tya.playback.audio.CacheMediaDataSource(outCache, mixCacheKey(plan.currentId)) },
-                outFrom, echo.music.iad1tya.playback.mix.BlendRenderer.outLengthMs(t), mixRate, cancelled,
-              )
-            val incPcm =
-              echo.music.iad1tya.playback.mix.IncomingDecoder.stereo(
-                { echo.music.iad1tya.playback.audio.CacheMediaDataSource(nextCache, mixCacheKey(plan.nextId)) },
-                incFrom, echo.music.iad1tya.playback.mix.BlendRenderer.incLengthMs(t), mixRate, cancelled,
-              )
+            // A decode that fails (its bytes not cached yet, a stream URL that expired) is tried
+            // again after fetching the song's start once more, rather than losing the transition.
+            suspend fun decode(cache: androidx.media3.datasource.cache.Cache, id: String, fromMs: Long, lenMs: Long): FloatArray? {
+              for (attempt in 0 until MIX_DECODE_TRIES) {
+                echo.music.iad1tya.playback.mix.IncomingDecoder.stereo(
+                  { echo.music.iad1tya.playback.audio.CacheMediaDataSource(cache, id) }, fromMs, lenMs, mixRate, cancelled,
+                )?.let { return it }
+                if (!isActive) return null
+                automixLog("mix: decoding $id for the render failed (try ${attempt + 1}), fetching it again")
+                if (id == plan.nextId) withTimeoutOrNull(MIX_PREPARE_TIMEOUT_MS) { prepareNextForMix(id) }
+                delay(1_500)
+              }
+              return null
+            }
+            val outPcm = decode(outCache, plan.currentId, outFrom, echo.music.iad1tya.playback.mix.BlendRenderer.outLengthMs(t))
+            val incPcm = outPcm?.let { decode(nextCache, plan.nextId, incFrom, echo.music.iad1tya.playback.mix.BlendRenderer.incLengthMs(t)) }
             if (outPcm == null || incPcm == null) {
               automixLog("mix: ${if (outPcm == null) "the outgoing" else "the next"} song could not be decoded for the render")
               null
@@ -6630,11 +6570,16 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           }
           .onFailure { automixLog("mix: the render failed (${it.javaClass.simpleName}: ${it.message})") }
           .getOrNull()
-      }
+      }.also { blendRender = BlendRenderJob(renderKey, it, renderStartedAt) }
     val blend = withTimeoutOrNull(budget) { rendering.await() }
-    if (!rendering.isCompleted) rendering.cancel()
+    if (!rendering.isCompleted) {
+      rendering.cancel()
+      blendRender = null
+    }
     val renderMs = android.os.SystemClock.elapsedRealtime() - renderStartedAt
     if (blend == null) {
+      // A failed render is not kept for a re-plan to pick up: the next try renders again.
+      if (blendRender?.key == renderKey) blendRender = null
       automixLog("mix: the transition could not be rendered (${renderMs} ms): plain transition this time")
       mixSkippedFor = plan.currentId
       scope.launch { scheduleCrossfade() }
@@ -7100,7 +7045,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     isPlayingFromAddon(mediaId) ||
       runCatching {
           // The key the song is actually read under: a mix's own key never holds a FLAC.
-          playerCache.getContentMetadata(mixCacheKey(mediaId)).get(CACHE_SOURCE_KEY, null as String?) ==
+          playerCache.getContentMetadata(mediaId).get(CACHE_SOURCE_KEY, null as String?) ==
             CACHE_SOURCE_ADDON
         }
         .getOrDefault(false)
@@ -8048,6 +7993,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     private const val MIX_PREFETCH_BYTES = 6L * 1024 * 1024
     /** How long a blend waits for those bytes before falling back to a plain transition. */
     private const val MIX_PREPARE_TIMEOUT_MS = 20_000L
+    /** Decodes of a song for a render before the transition goes plain. */
+    private const val MIX_DECODE_TRIES = 3
     /** How much of a song is fetched for its analysis when it is not downloaded (network). */
     private const val MAX_FETCH_BYTES_FOR_ANALYSIS = 12L * 1024 * 1024
     /** A downloaded song is read from the phone: its whole file, whatever its size. */
@@ -8227,7 +8174,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           .setHttpRequestHeaders(stream.headers)
           // The key the player reads under: a mix's own, so these YouTube bytes do not land in
           // (or get answered from) the downloaded file's cache entry.
-          .setKey(mixCacheKey(mediaId))
+          .setKey(mediaId)
           .build()
       val source = createCacheDataSource().createDataSource()
       try {
@@ -8362,11 +8309,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           }
           val resolutionGeneration = preferredAddonGeneration.get()
           val urlGeneration = songUrlGeneration(mediaId)
-          // During a mix a downloaded song plays from YouTube, so its download does not stand in
-          // for a ready stream: the next song must be fetched into the player's cache, or the
-          // mixer has nothing of it to decode and the transition goes plain.
-          val isFullyDownloaded =
-            downloadCache.getCachedSpans(mediaId).isNotEmpty() && !mixWantsYouTube(mediaId)
+          val isFullyDownloaded = downloadCache.getCachedSpans(mediaId).isNotEmpty()
           val effectivePreloadQuality = getEffectiveAudioQuality()
           val cachedPreload = songUrlCache["${mediaId}_${effectivePreloadQuality.name}"]
 
@@ -8553,7 +8496,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
                       DataSpec.Builder()
                         .setUri(stream.url.toUri())
                         .setHttpRequestHeaders(stream.headers)
-                        .setKey(mixCacheKey(mediaId))
+                        .setKey(mediaId)
                         .build()
                     val cacheDataSource = createCacheDataSource().createDataSource()
                     val cacheWriter =

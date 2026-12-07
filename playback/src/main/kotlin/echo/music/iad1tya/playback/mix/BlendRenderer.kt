@@ -107,6 +107,8 @@ object BlendRenderer {
   private const val HOP_MS = 0.5
   /** How much sharper than its average a song's folded kick must be to lock a grid on. */
   private const val MIN_SHARPNESS = 2.5
+  /** A drift over the blend (ms) worth correcting the stretch for. */
+  private const val MIN_DRIFT_MS = 4.0
   /** How far the stretched outgoing song may beat from the next one's period (~10 ms over 16 beats). */
   private const val MAX_GRID_MISMATCH = 0.001
 
@@ -292,14 +294,19 @@ object BlendRenderer {
       log(
         "blend render: try ${attempt + 1}: ${residuals.size} segments ($how): p95 %.1f max %.1f ms, mean %+.1f, drift %+.1f ms over the blend".format(p95, max, mean, drift),
       )
-      if (pass && (abs(mean) < 2.0 || attempt == TRIES - 1)) {
+      if (pass && (abs(mean) < 2.0 && (abs(drift) < MIN_DRIFT_MS || residuals.size < 3) || attempt == TRIES - 1)) {
         accepted = true
         break
       }
       if (attempt == TRIES - 1) break
-      // The next song late by [mean] ms: earlier by as much. The tempo stays the grids' (read to a
-      // hundredth of a millisecond per beat, sharper than this check can see a drift).
+      // The next song late by [mean] ms: earlier by as much. Later and later through the blend (a
+      // drift, read over three segments or more): the outgoing song plays its beats too fast, so it
+      // is stretched a little less, and rendered again. An offset alone left the same p95 on every
+      // try when the residual was a drift.
       delta -= mean * rate / 1000
+      if (abs(drift) >= MIN_DRIFT_MS && residuals.size >= 3) {
+        r = (r * (1 - b)).coerceIn(1 - MAX_STRETCH, 1 + MAX_STRETCH)
+      }
     }
     if (!accepted) {
       return null to "beats still %.1f ms apart (p95) after $TRIES tries".format(percentile(residuals.map { abs(it) }, 0.95))
