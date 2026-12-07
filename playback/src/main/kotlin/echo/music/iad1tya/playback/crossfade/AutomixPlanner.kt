@@ -234,11 +234,9 @@ object AutomixPlanner {
   enum class Fx {
     /** Just the blend (the bass swap). */
     NONE,
-    /** High-pass sweeps: the next song opens up, the outgoing one thins out. */
+    /** A high-pass sweep: the outgoing song thins out (a synced blend: over its last 8 beats). */
     FILTER,
-    /** The outgoing song goes dark under a low-pass. */
-    DUB,
-    /** The outgoing song's last beats into a beat-synced echo. */
+    /** The outgoing song's last beat into a beat-synced echo (exits only). */
     ECHO,
     /** The outgoing song slows to a stop like a turntable. */
     TAPE_STOP,
@@ -1142,28 +1140,21 @@ object AutomixPlanner {
     val swap = plan.bassSwapAt
     val beat = plan.beatFraction
     val s = smoothstep(ramp(p, swap - beat / 2, swap + beat / 2))
+    // The outgoing song full to the swap, the next one rising under it with no bass; after it, the
+    // outgoing one (no bass now) fading. The bass carries most of a club track's energy, so the
+    // loudness holds: equal power on the whole signal instead sank it 3-4 dB towards the swap
+    // (the next song's level counted with its bass, which is cut there).
     val base = Mix(
       outGain = kotlin.math.cos(PI / 2 * ramp(p, swap, 1f)).toFloat(),
       inGain = sin(PI / 2 * ramp(p, 0f, swap)).toFloat(),
       outBassCut = s,
       inBassCut = 1f - s,
     )
-    // The effect over it; the basslines swap the same way whichever it is.
+    // A synced blend carries no effect beyond, at most, the outgoing song thinning out under a
+    // high-pass over its last 8 beats: an echo or a dark low-pass over 27 s of two songs in time
+    // was heard as the volume behaving oddly ("il mix non è stato fluido").
     return when (plan.fx) {
-      // The next song opens from thin over the first half; the outgoing one thins out under a
-      // rising high-pass over the second.
-      Fx.FILTER -> base.copy(
-        inHighPass = 0.5f * (1f - smoothstep(ramp(p, 0f, swap))),
-        outHighPass = 0.8f * smoothstep(ramp(p, swap, 1f)),
-      )
-      // The outgoing song goes dark under a falling low-pass after the swap; the next one comes in
-      // with its highs held back.
-      Fx.DUB -> base.copy(
-        inHighCut = 0.4f * (1f - smoothstep(ramp(p, 0f, swap))),
-        outLowPass = 0.85f * smoothstep(ramp(p, swap, 1f)),
-      )
-      // The outgoing song's last bar into a beat-synced echo, ringing over the next one.
-      Fx.ECHO -> base.copy(outEcho = if (p >= 1f - 4 * beat) 0.8f else 0f)
+      Fx.FILTER -> base.copy(outHighPass = 0.7f * smoothstep(ramp(p, 1f - 8 * beat, 1f)))
       else -> base
     }
   }
@@ -1180,7 +1171,7 @@ object AutomixPlanner {
   }
 
   /** The effects of a club blend, and of an exit on the one (an echo out, or a blend not synced). */
-  private val CLUB_FX = listOf(Fx.NONE, Fx.FILTER, Fx.DUB, Fx.ECHO)
+  private val CLUB_FX = listOf(Fx.NONE, Fx.FILTER)
   private val EXIT_FX = listOf(Fx.ECHO, Fx.TAPE_STOP, Fx.FILTER)
 
   /**
