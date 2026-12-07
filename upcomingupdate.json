@@ -9,7 +9,7 @@
     "Player: automatically cache frequently played songs from listening history (2+ completed plays and activity in the last 7 days), with a configurable cap; manual downloads are excluded from the cap",
     "Home: simpler layout ordered like YouTube Music: filters first with Surprise me, shortcuts, YouTube Music's top sections, then personal ones; lighter section titles and song rows; community playlists off by default and the featured carousel switchable in Content settings",
     "Settings: new \"Collapse navigation bar while scrolling\" option under Liquid Glass settings (on by default) for the default bottom navigation bar; turn it off to keep that bar expanded while scrolling. The Apple style floating bar keeps its own shrink behavior",
-    "Discover: YouTube Music's own moods and genres (in the app language) open their real playlist pages instead of a search, and a new Charts page shows YouTube Music charts for the chosen country (default: content country, 70+ countries and worldwide) with chart playlists, top artists and the Apple Music Top 100 played through YouTube"
+    "Discover: YouTube Music's own moods and genres (in the app language) open their real playlist pages instead of a search, and a new Charts page shows YouTube Music charts for the chosen country (default: content country, 70+ countries and worldwide) laid out like YouTube Music's own Charts tab: the country's Top 100 songs ranked and playable right away, then chart playlists, genre charts and the ranked top artists with trend arrows"
   ],
   "bug_fixes": [
     "Queue: fix snackbar saying a song was removed from the playlist when swiping it out of the playback queue (#866)",

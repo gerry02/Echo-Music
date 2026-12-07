@@ -14,7 +14,21 @@ data class ChartsPage(
   /** Code of the country these charts are for ("ZZ" is the whole world). */
   val selectedCountry: String? = null,
 ) {
-  data class ChartSection(val title: String, val items: List<YTItem>, val chartType: ChartType)
+  data class ChartSection(
+    val title: String,
+    val items: List<YTItem>,
+    val chartType: ChartType,
+    /** Chart position, trend and subtitle per item id, for ranked rows such as top artists. */
+    val ranks: Map<String, Rank> = emptyMap(),
+  )
+
+  data class Rank(val position: Int, val trend: Trend, val subtitle: String?)
+
+  enum class Trend {
+    UP,
+    DOWN,
+    NEUTRAL,
+  }
 
   data class Country(val code: String, val name: String)
 
@@ -25,6 +39,18 @@ data class ChartsPage(
     NEW_RELEASES,
     ARTISTS,
   }
+
+  /**
+   * The country's "Top 100 music videos" chart: YouTube lists it last among the chart playlists
+   * (after trending and daily), in every country checked (IT, US, GB, DE, worldwide).
+   */
+  val topChart: PlaylistItem?
+    get() =
+      sections
+        .firstOrNull { it.chartType == ChartType.TOP }
+        ?.items
+        ?.filterIsInstance<PlaylistItem>()
+        ?.lastOrNull()
 
   companion object {
     const val WORLDWIDE = "ZZ"
@@ -71,6 +97,19 @@ data class ChartsPage(
       var carouselIndex = 0
       val sections =
         contents.mapNotNull { content ->
+          content.gridRenderer?.let { grid ->
+            // Some page variants list chart playlists in a grid instead of a carousel.
+            val title =
+              grid.header?.gridHeaderRenderer?.title?.runs?.firstOrNull()?.text
+                ?: return@mapNotNull null
+            val items =
+              grid.items.mapNotNull { item ->
+                item.musicTwoRowItemRenderer?.let(RelatedPage.Companion::fromMusicTwoRowItemRenderer)
+              }
+            if (items.isEmpty()) return@mapNotNull null
+            val type = if (carouselIndex++ == 0) ChartType.TOP else ChartType.GENRE
+            return@mapNotNull ChartSection(title = title, items = items, chartType = type)
+          }
           val shelf = content.musicCarouselShelfRenderer ?: return@mapNotNull null
           val title =
             shelf.header?.musicCarouselShelfBasicHeaderRenderer?.title?.runs?.firstOrNull()?.text
@@ -87,7 +126,17 @@ data class ChartsPage(
               carouselIndex++ == 0 -> ChartType.TOP
               else -> ChartType.GENRE
             }
-          ChartSection(title = title, items = items, chartType = type)
+          val ranks =
+            shelf.contents
+              .mapNotNull { it.musicResponsiveListItemRenderer }
+              .mapNotNull { row ->
+                val id = row.navigationEndpoint?.browseEndpoint?.browseId
+                  ?: row.playlistItemData?.videoId
+                  ?: return@mapNotNull null
+                rankOf(row)?.let { id to it }
+              }
+              .toMap()
+          ChartSection(title = title, items = items, chartType = type, ranks = ranks)
         }
 
       return ChartsPage(
@@ -108,6 +157,28 @@ data class ChartsPage(
           COUNTRY_CODE_REGEX.find(decoded)?.groupValues?.get(1)
         }
         .getOrNull()
+    }
+
+    internal fun rankOf(row: MusicResponsiveListItemRenderer): Rank? {
+      val column = row.customIndexColumn?.musicCustomIndexColumnRenderer ?: return null
+      val position = column.text?.runs?.firstOrNull()?.text?.trim()?.toIntOrNull() ?: return null
+      val icon = column.icon?.iconType.orEmpty()
+      val trend =
+        when {
+          icon.endsWith("_UP") -> Trend.UP
+          icon.endsWith("_DOWN") -> Trend.DOWN
+          else -> Trend.NEUTRAL
+        }
+      val subtitle =
+        row.flexColumns
+          .getOrNull(1)
+          ?.musicResponsiveListItemFlexColumnRenderer
+          ?.text
+          ?.runs
+          ?.joinToString("") { it.text }
+          ?.replace(' ', ' ')
+          ?.takeIf { it.isNotBlank() }
+      return Rank(position = position, trend = trend, subtitle = subtitle)
     }
 
     private fun fromResponsiveItem(renderer: MusicResponsiveListItemRenderer): YTItem? {

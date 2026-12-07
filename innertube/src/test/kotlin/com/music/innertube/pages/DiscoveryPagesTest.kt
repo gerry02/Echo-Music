@@ -142,4 +142,49 @@ class DiscoveryPagesTest {
       }
     }
   }
+
+  @Test
+  fun topArtistsKeepRankTrendAndSubscribers() {
+    val page = ChartsPage.fromBrowseResponse(load("charts_it.json"))
+    val artists = page.sections.first { it.chartType == ChartsPage.ChartType.ARTISTS }
+
+    val first = artists.items.first()
+    val rank = artists.ranks[first.id]
+    assertNotNull(rank)
+    assertEquals(1, rank!!.position)
+    assertEquals(ChartsPage.Trend.NEUTRAL, rank.trend)
+    assertEquals("Geolier", first.title)
+    // YouTube separates the number and unit with a no-break space; it is normalised.
+    assertEquals("1,35 Mln di iscritti", rank.subtitle)
+    assertEquals(
+      artists.items.indices.map { it + 1 },
+      artists.items.map { artists.ranks.getValue(it.id).position },
+    )
+    // Chart playlists are not ranked rows.
+    assertTrue(page.sections.first().ranks.isEmpty())
+  }
+
+  @Test
+  fun trendArrowsAreRead() {
+    fun row(icon: String) =
+      json.decodeFromString(
+        com.music.innertube.models.MusicResponsiveListItemRenderer.serializer(),
+        """{"flexColumns":[],"customIndexColumn":{"musicCustomIndexColumnRenderer":""" +
+          """{"text":{"runs":[{"text":"7"}]},"icon":{"iconType":"$icon"}}}}""",
+      )
+    assertEquals(ChartsPage.Trend.UP, ChartsPage.rankOf(row("ARROW_CHART_UP"))!!.trend)
+    assertEquals(ChartsPage.Trend.DOWN, ChartsPage.rankOf(row("ARROW_DROP_DOWN"))!!.trend)
+    assertEquals(ChartsPage.Trend.NEUTRAL, ChartsPage.rankOf(row("ARROW_CHART_NEUTRAL"))!!.trend)
+    assertEquals(7, ChartsPage.rankOf(row("ARROW_CHART_UP"))!!.position)
+  }
+
+  @Test
+  fun topChartIsTheTop100Playlist() {
+    val page = ChartsPage.fromBrowseResponse(load("charts_it.json"))
+    val top = page.topChart
+    assertNotNull(top)
+    assertEquals("PL4fGSI1pDJn5BPviUFX4a3IMnAgyknC68", top!!.id)
+    assertTrue(top.title.contains("100"))
+    assertEquals(null, ChartsPage(sections = emptyList(), continuation = null).topChart)
+  }
 }

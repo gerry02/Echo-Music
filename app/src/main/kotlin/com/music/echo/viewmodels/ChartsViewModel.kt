@@ -5,21 +5,19 @@ import androidx.datastore.preferences.core.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.music.innertube.YouTube
+import com.music.innertube.models.SongItem
 import com.music.innertube.pages.ChartsPage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import echo.music.iad1tya.constants.ChartsCountryKey
-import echo.music.iad1tya.ui.screens.search.suggestions.AppleMusicScraper
-import echo.music.iad1tya.ui.screens.search.suggestions.SuggestionTrack
 import echo.music.iad1tya.utils.dataStore
 import echo.music.iad1tya.utils.get
+import echo.music.iad1tya.utils.reportException
 import javax.inject.Inject
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @HiltViewModel
 class ChartsViewModel @Inject constructor(@ApplicationContext private val context: Context) :
@@ -37,9 +35,9 @@ class ChartsViewModel @Inject constructor(@ApplicationContext private val contex
   private val _country = MutableStateFlow<String?>(null)
   val country = _country.asStateFlow()
 
-  /** Apple Music top songs for the same country; empty when Apple has no chart for it. */
-  private val _appleTopSongs = MutableStateFlow<List<SuggestionTrack>>(emptyList())
-  val appleTopSongs = _appleTopSongs.asStateFlow()
+  /** Songs of the country's Top 100 chart, shown ranked at the top of the screen. */
+  private val _topSongs = MutableStateFlow<List<SongItem>>(emptyList())
+  val topSongs = _topSongs.asStateFlow()
 
   private var loadJob: Job? = null
 
@@ -56,14 +54,30 @@ class ChartsViewModel @Inject constructor(@ApplicationContext private val contex
             ?: YouTube.locale.gl.uppercase()
         _country.value = code
 
-        launch { loadAppleTopSongs(code) }
-
         YouTube.getChartsPage(country = code)
+          .recoverCatching { e ->
+            // Keep the screen usable if YouTube rejects the country filter: show the charts it
+            // picks from the request locale instead.
+            reportException(e)
+            YouTube.getChartsPage().getOrThrow()
+          }
           .onSuccess { page ->
+            if (page.sections.isEmpty()) {
+              _error.value = "YouTube Music returned no charts"
+              return@onSuccess
+            }
             _chartsPage.value = page
             page.selectedCountry?.let { _country.value = it }
+            page.topChart?.let { top ->
+              YouTube.playlist(top.id)
+                .onSuccess { _topSongs.value = it.songs }
+                .onFailure(::reportException)
+            }
           }
-          .onFailure { e -> _error.value = "Failed to load charts: ${e.message}" }
+          .onFailure { e ->
+            reportException(e)
+            _error.value = e.message ?: e.javaClass.simpleName
+          }
 
         _isLoading.value = false
       }
@@ -73,19 +87,9 @@ class ChartsViewModel @Inject constructor(@ApplicationContext private val contex
     if (code == _country.value && _chartsPage.value != null) return
     _country.value = code
     _chartsPage.value = null
-    _appleTopSongs.value = emptyList()
+    _topSongs.value = emptyList()
     viewModelScope.launch { context.dataStore.edit { it[ChartsCountryKey] = code } }
     loadCharts()
-  }
-
-  private suspend fun loadAppleTopSongs(code: String) {
-    // Apple has no worldwide chart: show the US one there, as Apple Music itself does.
-    val appleCode = if (code == ChartsPage.WORLDWIDE) "us" else code.lowercase()
-    val songs =
-      withContext(Dispatchers.IO) {
-        runCatching { AppleMusicScraper.fetchTopSongs(appleCode) }.getOrDefault(emptyList())
-      }
-    if (_country.value == code) _appleTopSongs.value = songs
   }
 
   fun loadMore() {
