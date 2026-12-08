@@ -78,6 +78,16 @@ class AnalysisQueue(
       if (!value) wakeUp.trySend(Unit)
     }
 
+  /**
+   * Set while nothing plays (paused, stopped): no song is started, so the phone is not fetching
+   * and decoding in the background once the user has stopped listening. It resumes on play.
+   */
+  @Volatile var idle = false
+    set(value) {
+      field = value
+      if (!value) wakeUp.trySend(Unit)
+    }
+
   /** Runs until cancelled. */
   suspend fun run() {
     while (true) {
@@ -104,7 +114,7 @@ class AnalysisQueue(
   /** The first song to come, within the limits, not analyzed yet and not given up on. */
   internal suspend fun nextToAnalyze(): String? {
     // A transition is being prepared or is running: the audio path has the phone to itself.
-    if (suspended) return null
+    if (suspended || idle) return null
     val list = upcoming
     val allowed = list.take(limits().ahead)
     for (id in allowed) {

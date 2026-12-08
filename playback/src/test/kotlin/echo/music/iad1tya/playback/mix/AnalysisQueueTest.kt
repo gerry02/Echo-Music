@@ -55,6 +55,20 @@ class AnalysisQueueTest {
   }
 
   @Test
+  fun nothingIsAnalyzedWhileNothingPlaysAndItResumesOnPlay() = runTest {
+    val f = Fake()
+    val q = f.queue()
+    q.idle = true
+    start(q)
+    q.setUpcoming(listOf("b", "c"))
+    advanceTimeBy(120_000)
+    assertEquals(emptyList<String>(), f.analyzed)
+    q.idle = false
+    advanceTimeBy(5_000)
+    assertEquals(listOf("b", "c"), f.analyzed)
+  }
+
+  @Test
   fun songsAlreadyAnalyzedAreSkipped() = runTest {
     val f = Fake()
     f.stored += "c"

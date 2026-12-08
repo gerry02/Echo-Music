@@ -355,17 +355,22 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   private var prebuffered: PrebufferedTransition? = null
   private val analysisDataSourceFactory by lazy { createDataSourceFactory() }
   /**
-   * Where the beat analysis and the blend's alignment run: two threads at background priority.
+   * Where the beat analysis and the blend's alignment run: two threads below normal priority.
    * On Dispatchers.IO/Default they competed with the audio path as equals, and a neural beat
    * tracker decoding megabytes is heard as a glitch in the song playing ("glitches whenever the
-   * analysis runs"). At background priority they take what the audio leaves.
+   * analysis runs"). One step above THREAD_PRIORITY_BACKGROUND: Android moves a thread at
+   * background priority into the background group (little cores, a few percent of the CPU), and
+   * a song's analysis took 25-45 s there against 3.6 s on the PC, so at the start of a Mix the
+   * songs ended before the next ones were analysed. The audio threads still come well first.
    */
   private val analysisDispatcher by lazy {
     val count = java.util.concurrent.atomic.AtomicInteger()
     java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
         Thread(
           {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            android.os.Process.setThreadPriority(
+              android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE
+            )
             r.run()
           },
           "mix-analysis-${count.incrementAndGet()}",
@@ -391,8 +396,10 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
 
   // Single generous budget for both priorities: a lookahead fetch can be promoted to
   // immediate mid-download (see maybeAnalyzeBeat), so it must not have been started on a
-  // shorter deadline that expires right when the track finally needs its beat data.
-  private fun beatAnalysisTimeoutMs(priority: BeatAnalysisPriority): Long = 45_000L
+  // shorter deadline that expires right when the track finally needs its beat data. At 45 s most
+  // analyses at the start of a Mix ran out of time and were thrown away and started again
+  // ("failed" exactly 45 s after "starting"): none was ready for minutes.
+  private fun beatAnalysisTimeoutMs(priority: BeatAnalysisPriority): Long = 120_000L
 
   private data class AutomixPair(
     val currentId: String,
@@ -824,6 +831,13 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   private val songUrlCache = ConcurrentHashMap<String, ResolvedStream>()
 
   private val bypassCacheForQualityChange = mutableSetOf<String>()
+
+  /**
+   * Songs whose download could not be read (a file cut short or damaged, still marked downloaded):
+   * they play from the stream for the rest of the session. Their download was read again on every
+   * retry, and the car was left on a source error until the song was skipped by hand.
+   */
+  private val brokenDownloads = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
   /** Throughput the player measured; before any load, an estimate for the network type. */
   private val bandwidthMeter by lazy {
@@ -1887,6 +1901,12 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
             runCatching {
               val restoredQueue = persistQueue.toQueue()
               this@MusicService.restoredQueue = restoredQueue
+              // The queue was playing mixed: it goes on mixed, as if Mix had been pressed on it.
+              val mixState = runCatching { filesDir.resolve(PERSISTENT_MIX_FILE).readText().trim() }.getOrNull()
+              if (mixState?.startsWith("on") == true) {
+                automixLog("mix: the queue restored was playing mixed, the Mix goes on")
+                startMixSession(pickBest = mixState.endsWith("best"))
+              }
               val playJob =
                 playQueue(
                   queue = restoredQueue,
@@ -4200,6 +4220,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   }
 
   override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+    pauseAnalysisWhileIdle(playWhenReady)
     if (!playWhenReady) {
       savePodcastPosition()
       reportEpisodeProgress(paused = true)
@@ -4574,6 +4595,28 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         !isAudioRendererError(error)
     ) {
       fallBackToYouTube(mediaId, paced = isRateLimitedError(error))
+      return
+    }
+
+    // A downloaded song that cannot be read: its file is cut short or damaged. It plays from the
+    // stream instead, once, right away; every other recovery below would read the same file again.
+    if (
+      mediaId != null &&
+        mediaId !in brokenDownloads &&
+        isNetworkConnected.value &&
+        !isAudioRendererError(error) &&
+        !isRateLimitedError(error) &&
+        runCatching { downloadCache.getCachedSpans(mediaId).isNotEmpty() }.getOrDefault(false)
+    ) {
+      brokenDownloads += mediaId
+      android.util.Log.i("Automix", "playback: the download of $mediaId could not be read (${error.message}), streaming it instead")
+      invalidateSongUrls(mediaId)
+      retryJob?.cancel()
+      retryJob = scope.launch {
+        player.seekTo(player.currentMediaItemIndex, player.currentPosition)
+        player.prepare()
+        if (player.playWhenReady) player.play()
+      }
       return
     }
 
@@ -5174,7 +5217,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         return@Factory dataSpec
       }
 
-      var shouldBypassCache = bypassCacheForQualityChange.contains(mediaId)
+      var shouldBypassCache = bypassCacheForQualityChange.contains(mediaId) || mediaId in brokenDownloads
 
       val dbFormat = runBlocking(Dispatchers.IO) { database.format(mediaId).firstOrNull() }
       val dbSong = runBlocking(Dispatchers.IO) { database.song(mediaId).firstOrNull() }
@@ -5899,6 +5942,14 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           Timber.tag(TAG).e(it, "Failed to save automix")
           reportException(it)
         }
+
+      // Whether this queue plays mixed: an interruption (the app closed by the system, the car
+      // turned off) restored the queue but not the Mix, and it went on with plain crossfades.
+      runCatching {
+        filesDir.resolve(PERSISTENT_MIX_FILE).writeText(
+          if (mixOn.value) "on ${if (mixPickBest.value) "best" else "order"}" else "off"
+        )
+      }
 
       runCatching {
         filesDir.resolve(PERSISTENT_PLAYER_STATE_FILE).outputStream().use { fos ->
@@ -7274,7 +7325,29 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     }
   }
 
+  private var idleAnalysisJob: Job? = null
+
+  /**
+   * Nothing playing (paused, stopped): the look-ahead starts no new song, and after a minute the
+   * one being analysed is dropped too. It was still fetching and decoding songs in the background
+   * after the user had stopped listening, on the battery. Play resumes it where it was.
+   */
+  private fun pauseAnalysisWhileIdle(playing: Boolean) {
+    analysisQueue.idle = !playing
+    idleAnalysisJob?.cancel()
+    idleAnalysisJob = null
+    if (playing) return
+    idleAnalysisJob = scope.launch {
+      delay(ANALYSIS_IDLE_GRACE_MS)
+      if (player.playWhenReady) return@launch
+      val running = synchronized(beatAnalysisJobs) { beatAnalysisJobs.values.map { it.job } }
+      if (running.isNotEmpty()) automixLog("analysis: nothing playing for a minute, ${running.size} analysis stopped")
+      running.forEach { it.cancel() }
+    }
+  }
+
   private fun analyzeUpcomingTracks() {
+    analysisQueue.idle = !player.playWhenReady
     if (!automixEnabled) {
       analysisQueueJob?.cancel()
       analysisQueueJob = null
@@ -7987,6 +8060,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     /** Beats after the blend over which the engine brings the next song back to its own tempo. */
     private const val MIX_EASE_BEATS = 8
     private const val ANALYSIS_QUEUE_MAX = 300
+    private const val ANALYSIS_IDLE_GRACE_MS = 60_000L
+    const val PERSISTENT_MIX_FILE = "persistent_mix.data"
     /** A song whose analysis failed (no tempo stored) is tried again after this. */
     private const val ANALYSIS_RETRY_FAILED_MS = 10 * 60_000L
     /** Resolution of the stream the analysis reads: a resolution that hangs must not freeze it. */

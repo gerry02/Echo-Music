@@ -245,6 +245,37 @@ class MixBench {
 
   }
 
+  /** -Pmix.timing=<song>: how long each step of a song's analysis takes (the phone's, on this PC). */
+  @Test
+  fun timing() {
+    val path = System.getProperty("mix.timing")
+    assumeTrue("set -Pmix.timing", path != null)
+    fun <T> timed(what: String, f: () -> T): T {
+      val t0 = System.nanoTime()
+      val r = f()
+      println("timing: $what %d ms".format((System.nanoTime() - t0) / 1_000_000))
+      return r
+    }
+    val x = timed("decode whole song") { decode(path!!) }
+    val frames = x.size / 2
+    val mono = FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 }
+    BeatAnalyzer.tracker = beatThis
+    BeatAnalyzer.vocals = silero
+    timed("warm up models") { analyze(x) }
+    val r = timed("windows: beat tracker + voices + mix points") { analyze(x) }!!
+    BeatAnalyzer.vocals = null
+    timed("windows without the voice detector") { analyze(x) }
+    BeatAnalyzer.vocals = silero
+    val head = MonoPcm(mono.copyOfRange(0, 20 * rate), rate)
+    timed("beat tracker on 20 s") { beatThis.track(head) }
+    timed("voice detector on 20 s") { silero.vocals(head) }
+    val feat = SongStructure.Features(rate)
+    timed("whole-song features (loudness + spectra)") { feat.add(mono) }
+    val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
+    timed("sections") { SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate) }
+    timed("parts") { SongStructure.parts(feat, r.bpm, anchor, frames * 1000L / rate) }
+  }
+
   /** -Pmix.structure=<file or folder>: the sections of each song, to check them by ear. */
   @Test
   fun structure() {
