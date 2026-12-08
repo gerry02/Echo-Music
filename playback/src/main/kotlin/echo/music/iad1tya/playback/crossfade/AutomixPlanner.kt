@@ -84,6 +84,8 @@ object AutomixPlanner {
     val lastVocalMs: Long? = null,
     /** The song's sections (intro, drops, breakdowns, outro), when its whole length was analysed. */
     val sections: List<SongStructure.Section>? = null,
+    /** Its verses and choruses from its sound ([SongStructure.parts]), when its whole length was analysed. */
+    val parts: List<SongStructure.Part>? = null,
   ) {
     /**
      * The first drop near the start: where its intro (or the breakdown after a short hot opening)
@@ -119,6 +121,11 @@ object AutomixPlanner {
 
     val periodMs: Double
       get() = 60_000.0 / bpm
+
+    /** A voice (singing, rap) in its last or first seconds: a sung song, not a dance track. */
+    val sung: Boolean
+      get() = lastVocalMs?.let { it > durationMs - TAIL_WINDOW_MS + 1_000 } == true ||
+        firstVocalMs?.let { it < HEAD_WINDOW_MS - 1_000 } == true
 
     val hasBeat: Boolean
       get() = gridTrusted && bpm > 0f && confidence >= MIN_CONFIDENCE
@@ -370,6 +377,9 @@ object AutomixPlanner {
   /** Length of the filtered blend between two songs with a beat that are not beat-synced. */
   const val FILTERED_BLEND_MS = 16_000L
 
+  /** The fade of a sung song left between two of its parts (see smooth). */
+  private const val SUNG_FADE_MS = 6_000.0
+
   /**
    * @param positionMs where the outgoing song is now: a plan never starts in the past.
    * @param fadeMs the user's crossfade length, used by the smooth style.
@@ -418,6 +428,17 @@ object AutomixPlanner {
   ): Plan? {
     val earliest = positionMs + 1_000
     withStems = stems
+    // A sung song whose verses and choruses are known is left between two of them, on the beat,
+    // with an echo (what a DJ does with rap): a blend placed by the loudness alone fell in the middle
+    // of a verse or a chorus.
+    if (force == null && beatSync && incoming != null && out.hasBeat && incoming.hasBeat && out.parts != null && out.sung) {
+      val ratio = unstretched(foldRatio(out.bpm / incoming.bpm))
+      val speed = if (abs(ratio - 1f) <= MAX_TEMPO_CHANGE) ratio else 1f
+      // Stretched to the outgoing tempo when the next song has bars before its entry to line up;
+      // otherwise (it starts hot) at its own tempo, which an echo does not need.
+      (echoOut(out, incoming, speed, earliest, tailRoomMs) ?: echoOut(out, incoming, 1f, earliest, tailRoomMs))
+        ?.let { return it.copy(reason = "${it.reason}: a sung song left between two of its parts") }
+    }
     // Both songs' shapes known: the transition is chosen for the pair among all the styles.
     if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat && (out.sections != null || force != null)) {
       choose(out, incoming, earliest, fadeMs, tailRoomMs, force)?.let { return it }
@@ -544,6 +565,7 @@ object AutomixPlanner {
   private fun exitPoint(out: Track, earliest: Long, room: Double, chorusBack: Boolean = false): Double? {
     val bar = out.periodMs * 4
     val end = out.audibleEndMs - room
+    if (chorusBack) partExit(out, earliest.toDouble(), end)?.let { return it }
     if (chorusBack) {
       // A sung song is left right after its second-to-last chorus (its loud block), not at its very
       // end: the next song takes over where a new verse would start, and the mix means something
@@ -579,6 +601,34 @@ object AutomixPlanner {
     if (at > end) at = snapDown(end, out.tailBars, bar * 2)
     if (at < earliest || at < out.durationMs * 0.6) return null
     return at
+  }
+
+  /**
+   * Where a sung song (rap above all) is left: between two of its parts, never inside a verse or a
+   * chorus (the user heard exits in the middle of both: the loudness sections saw one long body).
+   * The end of its second-to-last chorus (parts that repeat), else of its last one, else its last
+   * change of sound; from half the song on, by [end]. Null when its parts are not known.
+   */
+  private fun partExit(out: Track, earliest: Double, end: Double): Double? {
+    val parts = out.parts ?: return null
+    val from = maxOf(earliest, out.durationMs * 0.5)
+    fun ok(t: Double) = t in from..end
+    // Choruses: parts that come back closely and last 10 s at least, touching ones one block.
+    val blocks = ArrayList<Double>()
+    var open = false
+    for (p in parts) {
+      val chorus = p.repeat >= SongStructure.CHORUS_REPEAT && p.endMs - p.startMs >= 10_000
+      if (chorus && open) blocks[blocks.lastIndex] = p.endMs.toDouble()
+      else if (chorus) blocks += p.endMs.toDouble()
+      open = chorus
+    }
+    val bar = out.periodMs * 4
+    fun onBar(t: Double) = if (out.hasBeat) snapNearest(t, out.tailBars, bar) else t
+    // The second-to-last chorus may end a little before half the song (rap: 42-49 % in the songs
+    // measured): from 40 % on.
+    blocks.getOrNull(blocks.size - 2)?.let(::onBar)?.takeIf { it in maxOf(earliest, out.durationMs * 0.4)..end }?.let { return it }
+    blocks.lastOrNull()?.let(::onBar)?.takeIf(::ok)?.let { return it }
+    return parts.dropLast(1).map { onBar(it.endMs.toDouble()) }.lastOrNull(::ok)
   }
 
   /**
@@ -976,8 +1026,7 @@ object AutomixPlanner {
     val room = entry - firstBar
     // A sung outgoing song: left after its second-to-last chorus, and the next song under it only
     // for that chorus's last bar (never under the chorus itself).
-    val sung = out.lastVocalMs?.let { it > out.durationMs - TAIL_WINDOW_MS + 1_000 } == true ||
-      out.firstVocalMs?.let { it < HEAD_WINDOW_MS - 1_000 } == true
+    val sung = out.sung
     val maxLead = if (sung) 4 else ECHO_LEAD_BEATS
     val leadBeats =
       if (room < inBeat) {
@@ -1339,14 +1388,19 @@ object AutomixPlanner {
     // A next song that is not analysed at all: nothing is known about its voices, so the fade is
     // short and filtered. A plain six-second fade of two songs with a verse each laid the two vocals
     // right over each other — the user heard exactly that on a rap pair.
-    val fade =
+    var fade =
       (if (bothBeat) maxOf(fadeMs, filtered) else if (unknown) minOf(fadeMs, 4_000L) else fadeMs)
         .coerceIn(2_000L, FILTERED_BLEND_MS)
         .toDouble()
     val hardEnd = (out.durationMs - END_MARGIN_MS - tailRoomMs).toDouble()
     val audibleEnd = out.audibleEndMs
+    // A sung song with its parts known fades from between two of them, short: its next verse is
+    // not laid under the next song for sixteen seconds.
+    val partAt = if (out.sung) partExit(out, earliest.toDouble(), minOf(audibleEnd, hardEnd) - minOf(fade, SUNG_FADE_MS)) else null
+    if (partAt != null) fade = minOf(fade, SUNG_FADE_MS)
     var trigger =
-      out.trustedMixOutMs?.toDouble()?.takeIf { it + fade <= audibleEnd }
+      partAt
+        ?: out.trustedMixOutMs?.toDouble()?.takeIf { it + fade <= audibleEnd }
         ?: (minOf(audibleEnd, hardEnd) - fade)
     if (out.hasBeat) {
       val bar = out.periodMs * 4

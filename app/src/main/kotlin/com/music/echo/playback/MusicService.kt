@@ -6944,7 +6944,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           it.durationMs,
           if (it.gridTrusted) "grid ok" else "grid NOT measured on this stream",
           // The entry point the plan can use: a drop, else the end of the intro, else the first bar.
-          if (it.sections == null) "no sections" else "sections ${it.sections?.size ?: 0}",
+          (if (it.sections == null) "no sections" else "sections ${it.sections?.size ?: 0}") +
+            (it.parts?.let { p -> ", parts " + p.joinToString(" ") { q -> "${q.startMs / 1000}-${q.endMs / 1000}:${q.repeat}" } } ?: ", no parts"),
         )
       } ?: "not analyzed"
     val planKey = "$currentId>$nextId:$transition:$incomingAssumedYouTube"
@@ -7085,6 +7086,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         firstVocalMs = entity.firstVocalMs,
         lastVocalMs = entity.lastVocalMs,
         sections = echo.music.iad1tya.playback.audio.SongStructure.decode(entity.sections),
+        parts = echo.music.iad1tya.playback.audio.SongStructure.decodeParts(entity.sections),
       )
   }
 

@@ -174,3 +174,97 @@ class TransitionChoiceTest {
     assertEquals(SongStructure.decode(SongStructure.encode(s)), s)
   }
 }
+
+/** A sung song is left between two of its parts (verse, chorus), never inside one. */
+class PartExitTest {
+
+  private fun rap(parts: List<SongStructure.Part>?, bpm: Float = 90f) =
+    Track(
+      bpm = bpm,
+      confidence = 0.9f,
+      firstBeatOffsetMs = 250,
+      durationMs = 200_250,
+      downbeatOffsetMs = 250,
+      headAnchorMs = 250,
+      tailAnchorMs = 250,
+      firstSoundMs = 0,
+      lastSoundMs = 200_050,
+      firstVocalMs = 2_000,
+      lastVocalMs = 195_000,
+      // One loud body from the first verse to the end, as the loudness reads a rap song.
+      sections = listOf(Section(0, 8_250, Kind.INTRO, 40), Section(8_250, 200_250, Kind.BODY, 90)),
+      parts = parts,
+    )
+
+  private val next = Track(bpm = 92f, confidence = 0.9f, firstBeatOffsetMs = 250, durationMs = 180_000, downbeatOffsetMs = 250, headAnchorMs = 250, tailAnchorMs = 250, firstSoundMs = 0, lastSoundMs = 179_000, firstVocalMs = 9_000)
+
+  /** Verse, chorus, verse, chorus, verse, chorus (the choruses repeat). */
+  private val verses =
+    listOf(
+      SongStructure.Part(0, 40_250, 40),
+      SongStructure.Part(40_250, 62_250, 92),
+      SongStructure.Part(62_250, 102_250, 45),
+      SongStructure.Part(102_250, 124_250, 90),
+      SongStructure.Part(124_250, 164_250, 50),
+      SongStructure.Part(164_250, 186_250, 91),
+      SongStructure.Part(186_250, 200_250, 30),
+    )
+
+  @Test
+  fun aRapSongIsLeftAsItsSecondToLastChorusEnds() {
+    val out = rap(verses)
+    val plan = AutomixPlanner.plan(out, next, positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    assertEquals(plan.reason, Style.ECHO_OUT, plan.style)
+    // The echoed beat ends the chorus: the exit is where the lead-in ends.
+    val bar = 4 * 60_000.0 / 90
+    val exit = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
+    assertTrue("exit at $exit, the chorus ends at 124250", kotlin.math.abs(exit - 124_250) <= bar / 2 + 1)
+  }
+
+  @Test
+  fun pastItsSecondToLastChorusItIsLeftAsTheLastOneEnds() {
+    val plan = AutomixPlanner.plan(rap(verses), next, positionMs = 130_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    val bar = 4 * 60_000.0 / 90
+    val exit = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
+    assertTrue("exit at $exit, the last chorus ends at 186250", kotlin.math.abs(exit - 186_250) <= bar / 2 + 1)
+  }
+
+  @Test
+  fun withNoChorusItIsLeftOnItsLastChangeOfSound() {
+    val flat = verses.map { it.copy(repeat = 40) }
+    val plan = AutomixPlanner.plan(rap(flat), next, positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
+    val bar = 4 * 60_000.0 / 90
+    val exit = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
+    assertTrue("exit at $exit, on a part's end", verses.dropLast(1).any { kotlin.math.abs(exit - it.endMs) <= bar / 2 + 1 })
+  }
+
+  @Test
+  fun thePartsSurviveTheStoredSections() {
+    val secs = listOf(Section(0, 8_250, Kind.INTRO, 40), Section(8_250, 200_250, Kind.BODY, 90))
+    val s = SongStructure.encode(secs, verses)
+    assertEquals(secs, SongStructure.decode(s))
+    assertEquals(verses, SongStructure.decodeParts(s))
+    assertEquals(null, SongStructure.decodeParts(SongStructure.encode(secs)))
+  }
+
+  @Test
+  fun theSoundOfASongGivesItsParts() {
+    // Two sounds taking turns every 24 s: A (a 220 Hz tone) and B (a 330 Hz + 3 kHz chord).
+    val rate = 16_000
+    val f = SongStructure.Features(rate)
+    val n = rate * 192
+    val x = FloatArray(n) { i ->
+      val t = i.toDouble() / rate
+      val b = ((t / 24).toInt() % 2) == 1
+      (if (b) 0.3 * sin(2 * Math.PI * 330 * t) + 0.2 * sin(2 * Math.PI * 3_000 * t) else 0.5 * sin(2 * Math.PI * 220 * t)).toFloat()
+    }
+    f.add(x)
+    val parts = SongStructure.parts(f, 120f, 0.0, 192_000)
+    assertNotNull(parts)
+    // Boundaries every 24 s (on the bar), within a bar.
+    val inner = parts!!.dropLast(1).map { it.endMs }
+    assertTrue("boundaries $inner", inner.isNotEmpty() && inner.all { b -> (1..7).any { k -> kotlin.math.abs(b - k * 24_000L) <= 2_000 } })
+    // Each sound comes back: every whole part repeats.
+    assertTrue("repeats ${parts.map { it.repeat }}", parts.drop(1).dropLast(1).all { it.repeat >= SongStructure.CHORUS_REPEAT })
+  }
+}

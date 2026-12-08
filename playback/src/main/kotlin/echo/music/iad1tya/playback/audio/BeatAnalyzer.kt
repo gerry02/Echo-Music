@@ -29,9 +29,10 @@ object BeatAnalyzer {
    * downloaded file (8) sits on another master than the YouTube encode the mix plays, so those
    * rows are measured again on the stream the mix uses. 10: the confidence leaves out a window
    * with no beat to speak of (a techno breakdown in the middle of the song pulled solid grids under
-   * the blend threshold).
+   * the blend threshold). 11: the sections carry the song's parts (verses, choruses) from its
+   * sound, which a rap song needs to be left between two of them.
    */
-  const val VERSION = 10
+  const val VERSION = 11
 
   /**
    * The version of a grid found by Beat This! — the analysis the PC bench mixes on. A grid from the
@@ -402,7 +403,10 @@ object BeatAnalyzer {
             val f = features
             if (!ok || f == null) return@runCatching null
             val anchor = (result.headAnchorMs ?: result.downbeatOffsetMs ?: result.firstBeatOffsetMs).toDouble()
-            SongStructure.analyze(f, result.bpm, anchor, durationUs / 1000)?.let(SongStructure::encode)
+            val secs = SongStructure.analyze(f, result.bpm, anchor, durationUs / 1000)
+            // The verses and choruses too, from the sound: the loudness cannot tell them apart in rap.
+            val parts = runCatching { SongStructure.parts(f, result.bpm, anchor, durationUs / 1000) }.getOrNull()
+            if (secs == null && parts == null) null else SongStructure.encode(secs.orEmpty(), parts)
           }
           .onFailure { Timber.tag(TAG).d("Sections not measured (%s)", it.message) }
           .getOrNull()

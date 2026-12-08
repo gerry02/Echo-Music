@@ -100,7 +100,8 @@ class BlendBench {
         val plan =
           AutomixPlanner.plan(track(ra, aMs, secA), track(rb, bMs, sectionsOf(b, rb)), positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
         log(
-          "$tag: outgoing sections " + (secA?.joinToString { "${it.kind} %.1f-%.1f s".format(it.startMs / 1000.0, it.endMs / 1000.0) } ?: "none") +
+          "$tag: outgoing sections " + (secA.first?.joinToString { "${it.kind} %.1f-%.1f s".format(it.startMs / 1000.0, it.endMs / 1000.0) } ?: "none") +
+            "; parts " + (secA.second?.joinToString(" ") { "%.1f-%.1f:%d".format(it.startMs / 1000.0, it.endMs / 1000.0, it.repeat) } ?: "none") +
             (plan?.let { "; blend %.1f-%.1f s of %.1f".format(it.triggerMs / 1000.0, (it.triggerMs + it.overlapMs) / 1000.0, aMs / 1000.0) } ?: ""),
         )
         if (plan == null) {
@@ -320,15 +321,16 @@ class BlendBench {
     return x.copyOfRange(s * 2, e * 2)
   }
 
-  private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): List<SongStructure.Section>? {
+  private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): Pair<List<SongStructure.Section>?, List<SongStructure.Part>?> {
     val feat = SongStructure.Features(rate)
     val frames = x.size / 2
     feat.add(FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 })
     val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
-    return SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate)
+    return SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate) to
+      SongStructure.parts(feat, r.bpm, anchor, frames * 1000L / rate)
   }
 
-  private fun track(r: BeatAnalyzer.Result, durationMs: Long, sections: List<SongStructure.Section>?) =
+  private fun track(r: BeatAnalyzer.Result, durationMs: Long, sp: Pair<List<SongStructure.Section>?, List<SongStructure.Part>?>) =
     AutomixPlanner.Track(
       bpm = r.bpm,
       confidence = r.confidence,
@@ -345,7 +347,8 @@ class BlendBench {
       keyIsMinor = r.keyIsMinor,
       firstVocalMs = r.firstVocalMs,
       lastVocalMs = r.lastVocalMs,
-      sections = sections,
+      sections = sp.first,
+      parts = sp.second,
     )
 
   /** The windows the phone analyzes: 18 s mid, the first 20 s, the last 30 s. */

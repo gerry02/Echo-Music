@@ -257,8 +257,17 @@ class MixBench {
       val x = decode(file.path)
       val r = analyze(x) ?: continue
       val sections = sectionsOf(x, r)
+      val durationMs = x.size / 2 * 1000L / rate
+      val parts = partsOf(x, r)
+      // Where the planner leaves this song for a next one at another tempo that starts hot: an echo
+      // out, on the exit the song's own shape gives.
+      val next = AutomixPlanner.Track(bpm = r.bpm * 1.2f, confidence = 0.9f, firstBeatOffsetMs = 0, durationMs = 180_000, downbeatOffsetMs = 0, headAnchorMs = 0, tailAnchorMs = 0, firstSoundMs = 0, lastSoundMs = 179_000, firstVocalMs = 500)
+      val plan = AutomixPlanner.plan(track(r, durationMs, sections).copy(parts = parts), next, positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000)
+      val exit = plan?.let { it.triggerMs + it.overlapMs * it.bassSwapAt }
       val line = "${file.name} (%.1f bpm): ".format(r.bpm) +
-        (sections?.joinToString("  ") { "%s %s-%s (%d)".format(it.kind, mmss(it.startMs), mmss(it.endMs), it.energy) } ?: "none")
+        (sections?.joinToString("  ") { "%s %s-%s (%d)".format(it.kind, mmss(it.startMs), mmss(it.endMs), it.energy) } ?: "none") +
+        " | parts " + (parts?.joinToString("  ") { "%s-%s:%d".format(mmss(it.startMs), mmss(it.endMs), it.repeat) } ?: "none") +
+        " | exit " + (exit?.let { mmss(it.toLong()) } ?: "none") + " (" + (plan?.reason ?: "no plan") + ")"
       println(line)
       out.appendLine(line)
     }
@@ -379,6 +388,14 @@ class MixBench {
     feat.add(mono)
     val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
     return SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate)
+  }
+
+  private fun partsOf(x: FloatArray, r: BeatAnalyzer.Result): List<SongStructure.Part>? {
+    val feat = SongStructure.Features(rate)
+    val frames = x.size / 2
+    feat.add(FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 })
+    val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
+    return SongStructure.parts(feat, r.bpm, anchor, frames * 1000L / rate)
   }
 
   private fun keyName(pc: Int?, minor: Boolean?): String =
