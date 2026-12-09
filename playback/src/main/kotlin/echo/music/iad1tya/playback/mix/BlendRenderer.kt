@@ -87,7 +87,15 @@ class RenderedBlend(
  */
 object BlendRenderer {
   /** The outgoing song untouched before the trigger: the player is joined to the render in it. */
-  const val PRE_MS = 6_000L
+  /**
+   * The outgoing song before the trigger: the player is joined to the render in its untouched part,
+   * and before a stretched blend its tempo rides to the next song's over [RAMP_BEATS] beats there.
+   */
+  const val PRE_MS = 14_000L
+  /** Beats over which the outgoing song's tempo rides to the next one's before the blend. */
+  private const val RAMP_BEATS = 16
+  /** The untouched part left before the ride, for the player to be matched on. */
+  private const val MATCH_ROOM_MS = 5_000L
   /** The next song alone after the blend: time for the player to be moved to it and joined. */
   const val TAIL_MS = 10_000L
   /** How much of the next song is decoded before its planned start (the placement moves it). */
@@ -359,7 +367,18 @@ object BlendRenderer {
     if (abs(shiftMs) > gIn.period / 4 && trackerTrusted) {
       return null to "the kick grids moved the next song %+.0f ms from the beat tracker (over a quarter beat)".format(shiftMs)
     }
-    var tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
+    // The tempo change is not a jump at the trigger: the outgoing song rides to the next one's tempo
+    // over the 16 beats before it, the way a DJ moves the pitch fader ("the passage is too quick").
+    val rampIn = if (abs(r - 1) < 0.003) 0 else minOf((RAMP_BEATS * outFit.period * rate / 1000).toInt(), kT - (MATCH_ROOM_MS * rate / 1000).toInt()).coerceAtLeast(0)
+    var rampOut = rampIn
+    var rampShift = 0L
+    fun timeline(r: Double): FloatArray {
+      val t = rampedTimeline(src, kT, r, lFrames + 3 * rate, rampIn)
+      rampOut = t.second
+      rampShift = (t.second - rampIn).toLong()
+      return t.first
+    }
+    var tl = timeline(r)
     var tl22 = mono(tl, rate)
     // The stretch as it came out: the outgoing grid on the rendered song should beat at the next one's.
     // Read again on the render it must beat at the next song's period: where it does not, one of the
@@ -395,7 +414,7 @@ object BlendRenderer {
     var nearP95 = Double.MAX_VALUE
     for (attempt in 0 until TRIES) {
       if (renderedR != r) {
-        tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
+        tl = timeline(r)
         tl22 = mono(tl, rate)
         renderedR = r
       }
@@ -453,7 +472,7 @@ object BlendRenderer {
       delta = bDelta
       residuals = bRes.first
       how = bRes.second
-      if (renderedR != r) tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
+      if (renderedR != r) tl = timeline(r)
       accepted = true
       log("blend render: kept the best try that passed, p95 %.1f ms".format(bestP95))
     }
@@ -462,7 +481,7 @@ object BlendRenderer {
       delta = bDelta
       residuals = bRes.first
       how = bRes.second
-      if (renderedR != r) tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
+      if (renderedR != r) tl = timeline(r)
       accepted = true
       log("blend render: out of time, kept the closest try, p95 %.1f ms".format(nearP95))
     }
@@ -485,7 +504,8 @@ object BlendRenderer {
         r, (delta - planned) * 1000.0 / rate,
         residuals.size, percentile(sorted, 0.5), percentile(sorted, 0.95), sorted.maxOrNull() ?: 0.0,
       ) + "; fx ${plan.fx.name.lowercase()}"
-    return mix(src, plan, tl, kT, lFrames, incOffset, curves, echoFrames, synced = true, stretch = r, residuals = residuals, beatMs = pIn, report = report) to report
+    val rideNote = if (rampIn > 0) "; tempo ridden over the %d beats before".format(RAMP_BEATS) else ""
+    return mix(src, plan, tl, kT, lFrames, incOffset, curves, echoFrames, synced = true, stretch = r, residuals = residuals, beatMs = pIn, report = report + rideNote, rawEnd = kT - rampOut, outStart = src.outStartFrame + rampShift) to report + rideNote
   }
 
   /**
@@ -646,6 +666,58 @@ object BlendRenderer {
 
 
   /** The outgoing song on the output's timeline: untouched to the trigger, then at [r]. */
+  /**
+   * [outgoingTimeline] with the tempo ridden from 1 to [r] over the [rampIn] song frames before the
+   * trigger, which still lands on buffer frame [kT]. Returns the buffer and the ride's length in it;
+   * the untouched part before is moved by the difference (its first frames, when the ride is shorter
+   * than the song frames it read, are silence: the player is matched later on).
+   */
+  private fun rampedTimeline(src: BlendSources, kT: Int, r: Double, after: Int, rampIn: Int): Pair<FloatArray, Int> {
+    if (rampIn <= 0) return outgoingTimeline(src, kT, r, after) to 0
+    // The ride, rendered first on its own: the speed follows where the stretcher reads (its nominal
+    // input position), and the output frame where that reaches the trigger is where the ride ends.
+    val from = kT - rampIn
+    val stretcher = TimeStretcher(2, src.rate, from.toLong(), STRETCH_TOLERANCE_MS)
+    val maxOut = rampIn + after + src.rate
+    var y = FloatArray(maxOut * 2)
+    var produced = 0
+    var fed = from
+    var rampOut = -1
+    while (fed < src.outFrames && produced < maxOut) {
+      val nominal = stretcher.nominalInputPosition
+      val x = ((nominal - from) / rampIn).coerceIn(0.0, 1.0)
+      stretcher.speed = 1 + (r - 1) * x
+      val n = minOf(256, src.outFrames - fed)
+      val before = produced
+      val chunk = stretcher.process(src.out, fed * 2, n)
+      fed += n
+      val k = minOf(chunk.size / 2, maxOut - produced)
+      System.arraycopy(chunk, 0, y, produced * 2, k * 2)
+      produced += k
+      if (rampOut < 0 && stretcher.nominalInputPosition >= kT && produced > before) {
+        // Where between this chunk's first and last output frame the nominal position crossed kT.
+        val after0 = stretcher.nominalInputPosition
+        val back = (after0 - kT) / stretcher.speed
+        rampOut = (produced - back).roundToInt().coerceIn(before, produced)
+      }
+      if (rampOut >= 0 && produced - rampOut >= after) break
+    }
+    if (rampOut < 0) return outgoingTimeline(src, kT, r, after) to 0
+    val shift = rampOut - rampIn
+    val total = kT + after
+    val tl = FloatArray(total * 2)
+    val rideStart = kT - rampOut
+    for (j in 0 until rideStart) {
+      val sIdx = j + shift
+      if (sIdx < 0 || sIdx >= src.outFrames) continue
+      tl[j * 2] = src.out[sIdx * 2]
+      tl[j * 2 + 1] = src.out[sIdx * 2 + 1]
+    }
+    val n = minOf(produced, total - rideStart)
+    System.arraycopy(y, 0, tl, rideStart * 2, n * 2)
+    return tl to rampOut
+  }
+
   private fun outgoingTimeline(src: BlendSources, kT: Int, r: Double, after: Int): FloatArray {
     val total = kT + after
     val tl = FloatArray(total * 2)
@@ -812,6 +884,10 @@ object BlendRenderer {
     residuals: DoubleArray,
     beatMs: Double,
     report: String,
+    /** Where the untouched outgoing song ends in the buffer (the tempo ride starts there). */
+    rawEnd: Int = kT,
+    /** The outgoing song's frame at buffer frame 0 (moved by the ride's length). */
+    outStart: Long = src.outStartFrame,
   ): RenderedBlend? {
     val rate = src.rate
     // The next song as far as it was decoded, at most the tail after the blend.
@@ -901,8 +977,8 @@ object BlendRenderer {
     return RenderedBlend(
       pcm = pcm,
       rate = rate,
-      outStartFrame = src.outStartFrame,
-      rawFrames = kT,
+      outStartFrame = outStart,
+      rawFrames = rawEnd,
       triggerIndex = kT,
       blendEndIndex = kT + lFrames,
       incIndexOffset = incOffset,

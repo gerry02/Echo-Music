@@ -1193,11 +1193,20 @@ object AutomixPlanner {
     // outgoing one (no bass now) fading. The bass carries most of a club track's energy, so the
     // loudness holds: equal power on the whole signal instead sank it 3-4 dB towards the swap
     // (the next song's level counted with its bass, which is cut there).
+    // Played like a DJ on a three-band EQ, a phrase at a time (four phrases of 16 beats): the next
+    // song comes in on its highs (hats, percussion) with its mids held back; in the second phrase the
+    // hats swap (the outgoing ones down) and the next song's mids open; the basses swap on the bar
+    // in the middle; in the third phrase the outgoing song's mids go, and in the last it fades out.
+    // Before, the whole blend was one bass swap under two plain fades.
+    val half = swap / 2
     val base = Mix(
       outGain = kotlin.math.cos(PI / 2 * ramp(p, swap, 1f)).toFloat(),
       inGain = sin(PI / 2 * ramp(p, 0f, swap)).toFloat(),
       outBassCut = s,
       inBassCut = 1f - s,
+      inMidCut = 0.7f * (1f - smoothstep(ramp(p, half, swap - beat))),
+      outHighCut = 0.6f * smoothstep(ramp(p, half, swap)),
+      outMidCut = 0.6f * smoothstep(ramp(p, swap + beat, swap + (1f - swap) / 2)),
     )
     // A synced blend carries no effect beyond, at most, the outgoing song thinning out under a
     // high-pass over its last 8 beats: an echo or a dark low-pass over 27 s of two songs in time
