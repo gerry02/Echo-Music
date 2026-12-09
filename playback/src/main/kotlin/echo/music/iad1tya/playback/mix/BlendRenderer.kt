@@ -821,6 +821,7 @@ object BlendRenderer {
     // word it starts a little before its bar.
     var openMs = 0.0
     var voiceNote = ""
+    var outVoices: List<LongRange> = emptyList()
     voices()?.let { det ->
       val outV = voiceRanges(det, src.out, src.outFrames, src.outStartFrame, rate)
       val inV = voiceRanges(det, src.inc, src.incFrames, src.incStartFrame, rate)
@@ -830,6 +831,7 @@ object BlendRenderer {
         voiceNote += "; exit moved %+.1f s off a line".format((moved - landOutMs) / 1000)
         landOutMs = moved
       }
+      outVoices = outV
       val inBeat = plan.incomingBeatMs
       val inEndMs = (src.incStartFrame + src.incFrames) * 1000.0 / rate
       if (inBeat > 0) {
@@ -850,6 +852,14 @@ object BlendRenderer {
         voiceNote += "; open half a beat early for a line on the bar"
       }
     }
+    // The outgoing song's last word, where it ends around the landing: let it end (up to a beat and
+    // a half past the one), then fade it into an echo. A cut a tenth of a second after the one cut
+    // every last word ("brutalmente troncata").
+    val lastWordEnd = outVoices
+      // (a line that starts at the one is not a last word: it goes before it speaks)
+      .filter { it.last > landOutMs - beatMs && it.first < landOutMs - beatMs / 2 }
+      .maxOfOrNull { it.last }
+      ?.toDouble()
     var beatsAfter = 4
     while (beatsAfter > 1 && landOutMs + beatsAfter * beatMs + HANDOVER_SLACK_MS > outSongEndMs) beatsAfter--
     val e = (ms(landOutMs.roundToLong(), rate) - src.outStartFrame).toInt()
@@ -873,19 +883,24 @@ object BlendRenderer {
     // outgoing song's dry sound is gone by then (its echo rings on).
     val inOpen = land - maxOf(0.1f * one, (openMs / beatMs).toFloat() * one)
     val early = openMs > 0
+    // Where the last word ends, in blend progress from the landing (0: before it).
+    val wordTail = lastWordEnd?.let { (((it + 80 - landOutMs) / beatMs).coerceIn(0.0, 1.5)).toFloat() * one } ?: 0f
+    val wordEnd = land + wordTail
+    val hasWord = lastWordEnd != null
     // The exit's effect (the planner varies it): the echo, a turntable stop on the last beat, a
     // high-pass sweep over the whole build, or a beat roll into the one.
     val fx = when (plan.fx) {
       AutomixPlanner.Fx.TAPE_STOP -> AutomixPlanner.Fx.TAPE_STOP
       AutomixPlanner.Fx.FILTER -> AutomixPlanner.Fx.FILTER
-      AutomixPlanner.Fx.ROLL -> AutomixPlanner.Fx.ROLL
+      // A roll repeats the beat two before the one: a word in the last beat would be lost to it.
+      AutomixPlanner.Fx.ROLL -> if (lastWordEnd != null && lastWordEnd > landOutMs - beatMs) AutomixPlanner.Fx.ECHO else AutomixPlanner.Fx.ROLL
       else -> AutomixPlanner.Fx.ECHO
     }
     val curves = { p: Float ->
       val m = AutomixPlanner.Mix(
-        outGain = 1f - smoothstep(ramp(p, land - 0.5f * one, land + one)),
+        outGain = 1f - (if (hasWord) 0.35f else 1f) * smoothstep(ramp(p, land - 0.5f * one, land + one)),
         inGain = 0.3f * smoothstep(ramp(p, inOpen - 2 * one, inOpen)) + 0.7f * smoothstep(ramp(p, inOpen, inOpen + 0.08f * one)),
-        outEcho = if (p >= land - one && p <= land) 0.8f else 0f,
+        outEcho = if (p >= land - one && p <= maxOf(land, wordEnd)) 0.8f else 0f,
         outBassCut = smoothstep(ramp(p, land - 4 * one, land - one)),
         outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)) + 0.3f * smoothstep(ramp(p, land - one, land)),
         outLowPass = 0.6f * smoothstep(ramp(p, land, 1f)),
@@ -897,13 +912,14 @@ object BlendRenderer {
         AutomixPlanner.Fx.TAPE_STOP -> m.copy(
           outEcho = 0f,
           outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)),
-          outTapeRate = 1f - smoothstep(ramp(p, land - one, land)),
-          outGain = 1f - smoothstep(ramp(p, land - 0.2f * one, land + 0.3f * one)),
+          outTapeRate = 1f - smoothstep(ramp(p, wordEnd - one, wordEnd)),
+          outGain = 1f - smoothstep(ramp(p, wordEnd - 0.2f * one, wordEnd + 0.3f * one)),
         )
         AutomixPlanner.Fx.FILTER -> m.copy(
-          outEcho = 0f,
+          // The last word left in a short echo, the sweep's own tail.
+          outEcho = if (hasWord && p >= wordEnd - 0.5f * one && p <= wordEnd) 0.6f else 0f,
           outHighPass = 0.9f * smoothstep(ramp(p, 0f, land)),
-          outGain = 1f - smoothstep(ramp(p, land - 0.3f * one, land + 0.5f * one)),
+          outGain = 1f - smoothstep(ramp(p, land - 0.3f * one, wordEnd + 0.5f * one)),
         )
         AutomixPlanner.Fx.ROLL -> m.copy(
           // The roll itself is in the timeline (below); the last eighths ring on in the echo.
@@ -913,18 +929,20 @@ object BlendRenderer {
         )
         else -> m
       }
-      // The outgoing voice never over the next one's: its dry sound out by the next song's opening
-      // (a quarter beat after the landing at the latest).
-      val dryOut = if (early) inOpen + 0.05f * one else land + 0.25f * one
-      fxed.copy(outGain = fxed.outGain * (1f - smoothstep(ramp(p, dryOut - 0.15f * one, dryOut))))
+      // The outgoing dry sound out over 0.4 beat once its last word has ended (into its echo); with
+      // no word there, by the next song's opening (a quarter beat after the landing at the latest).
+      val dryFrom = if (hasWord) wordEnd else if (early) inOpen - 0.35f * one else land - 0.15f * one
+      fxed.copy(outGain = fxed.outGain * (1f - smoothstep(ramp(p, dryFrom, dryFrom + 0.4f * one))))
     }
     val tl = outgoingTimeline(src, start, 1.0, lFrames + 3 * rate)
     if (fx == AutomixPlanner.Fx.ROLL) roll(tl, e, b)
     val echoFrames = when (fx) {
       AutomixPlanner.Fx.ECHO -> b / 2
       AutomixPlanner.Fx.ROLL -> b / 4
+      AutomixPlanner.Fx.FILTER -> if (hasWord) b / 2 else 0
       else -> 0
     }
+    if (hasWord) voiceNote += "; last word ends %+.0f ms from the one".format(lastWordEnd!! - landOutMs)
     return mix(
       src, plan, tl, start, lFrames, incOffset, curves, echoFrames,
       synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = "$why, ${fx.name.lowercase().replace('_', ' ')}, $lead beats of build$voiceNote",
