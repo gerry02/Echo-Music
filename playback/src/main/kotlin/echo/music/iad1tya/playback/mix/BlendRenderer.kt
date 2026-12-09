@@ -92,8 +92,8 @@ object BlendRenderer {
   const val TAIL_MS = 10_000L
   /** How much of the next song is decoded before its planned start (the placement moves it). */
   const val INCOMING_LEAD_MS = 1_000L
-  const val MAX_STRETCH = 0.04
-  const val TARGET_P95_MS = 10.0
+  const val MAX_STRETCH = 0.06
+  const val TARGET_P95_MS = 14.0
   const val TARGET_MAX_MS = 20.0
   private const val ANALYSIS_RATE = 22_050
   private const val CHECK_RATE = 16_000
@@ -106,7 +106,7 @@ object BlendRenderer {
   /** The grid's resolution (ms). */
   private const val HOP_MS = 0.5
   /** How much sharper than its average a song's folded kick must be to lock a grid on. */
-  private const val MIN_SHARPNESS = 2.5
+  private const val MIN_SHARPNESS = 2.0
   /** A drift over the blend (ms) worth correcting the stretch for. */
   private const val MIN_DRIFT_MS = 4.0
   /** How far the stretched outgoing song may beat from the next one's period (~10 ms over 16 beats). */
@@ -114,8 +114,6 @@ object BlendRenderer {
   /** Close enough to keep when the transition is due before a try reaches the target (ms). */
   private const val NEAR_P95_MS = 15.0
   private const val NEAR_MAX_MS = 25.0
-  /** How far a tempo from the median gap may be off the analysis' before the analysis' is taken. */
-  private const val HINT_TOLERANCE = 0.02
   /** The fade a club blend falls back to when the beats cannot be locked (ms). */
   const val LONG_FADE_MS = 16_000L
 
@@ -256,9 +254,77 @@ object BlendRenderer {
       "grids: outgoing " + (gOut?.let { "%.3f ms (%.1fx sharp, kick %+.0f ms from the tracker's beat, tracker agree %.2f)".format(it.period, it.sharpness, it.kickAfterBeatMs, it.agree) } ?: "none") +
         ", next " + (gIn?.let { "%.3f ms (%.1fx sharp, kick %+.0f ms from the tracker's beat, tracker agree %.2f)".format(it.period, it.sharpness, it.kickAfterBeatMs, it.agree) } ?: "none"),
     )
-    if (gOut == null || gIn == null || gOut.sharpness < MIN_SHARPNESS || gIn.sharpness < MIN_SHARPNESS) {
+    // A side whose kick does not fold (a rolling or broken kick, a stretch with little of it): its
+    // grid from the beat tracker's beats instead, when they agree on one phase. The checked tries
+    // below still decide whether the blend locks; refusing here sent half the techno pairs to a fade.
+    val gOutUsed = gOut?.takeIf { it.sharpness >= MIN_SHARPNESS } ?: trackerGrid(outBeats, gOut?.period ?: outFit.period, tMs - 8_000, tMs + lMs * r + 500)
+    val gInUsed = gIn?.takeIf { it.sharpness >= MIN_SHARPNESS } ?: trackerGrid(incBeats, gIn?.period ?: pIn, sMs - 500, sMs + lMs + 500)
+    if (gOutUsed !== gOut || gInUsed !== gIn) {
+      log("grids from the beat tracker: outgoing " + (gOutUsed?.let { "%.3f ms (agree %.2f)".format(it.period, it.agree) } ?: "none") +
+        ", next " + (gInUsed?.let { "%.3f ms (agree %.2f)".format(it.period, it.agree) } ?: "none"))
+    }
+    if (gOutUsed == null || gInUsed == null) {
       return null to "no steady kick to lock the two grids on"
     }
+    return syncOnGrids(src, plan, kT, tracker, outMono, incMono, outBeats, incBeats, outFit, incFit, outSongEndMs, log, timeUp, gOutUsed, gInUsed, m, pIn, beats, lFrames, lMs, tFrame, sFrame, kTMs, incStartMs, delta, planned)
+  }
+
+  /** The beat tracker's beats between [from] and [to] on [period]: their phase, if they agree on one. */
+  private fun trackerGrid(beats: DoubleArray, period: Double, from: Double, to: Double): Grid? {
+    val inWindow = beats.filter { it >= from && it <= to }
+    if (inWindow.size < 16) return null
+    var sx = 0.0
+    var sy = 0.0
+    for (t in inWindow) {
+      val ang = 2 * Math.PI * ((t - from) % period) / period
+      sx += kotlin.math.cos(ang)
+      sy += kotlin.math.sin(ang)
+    }
+    val agree = kotlin.math.sqrt(sx * sx + sy * sy) / inWindow.size
+    if (agree < 0.7) return null
+    val near = ((kotlin.math.atan2(sy, sx) / (2 * Math.PI) * period) + period) % period
+    return Grid(period, from + near, 0.0, agree = agree)
+  }
+
+  private fun syncOnGrids(
+    src: BlendSources,
+    plan: AutomixPlanner.Plan,
+    kT: Int,
+    tracker: BeatTracker?,
+    outMono: FloatArray,
+    incMono: FloatArray,
+    outBeats: DoubleArray,
+    incBeats: DoubleArray,
+    outFit: Fit,
+    incFit: Fit,
+    outSongEndMs: Long,
+    log: (String) -> Unit,
+    timeUp: () -> Boolean,
+    gOut: Grid,
+    gIn: Grid,
+    m: Double,
+    pIn: Double,
+    beats: Int,
+    lFrames: Int,
+    lMs: Double,
+    tFrame: Long,
+    sFrame: Long,
+    kTMs: Double,
+    incStartMs: Double,
+    delta0: Double,
+    trackerPlaced: Double,
+  ): Pair<RenderedBlend?, String> {
+    val rate = src.rate
+    var r: Double
+    var delta = delta0
+    var planned = trackerPlaced
+    val tMs = tFrame * 1000.0 / rate
+    val sMs = sFrame * 1000.0 / rate
+    fun outIndex(bMs: Double, r: Double): Double {
+      val b = bMs * rate / 1000
+      return if (b < tFrame) b - src.outStartFrame else kT + (b - tFrame) / r
+    }
+    fun incIndex(cMs: Double, delta: Double): Double = kT + (cMs * rate / 1000 - sFrame) + delta
     r = gOut.period / gIn.period
     if (abs(r - 1) > MAX_STRETCH) return null to "tempos %.1f %% apart (over %.0f %%)".format(abs(r - 1) * 100, MAX_STRETCH * 100)
     // The phase is the beat tracker's, not the folded low band's steepest rise: on a rolling bass
@@ -279,7 +345,16 @@ object BlendRenderer {
     // The grids only refine where the tracker put the next song (a few ms). Moved by more than a
     // quarter beat, the two did not agree on which pulse is the beat: not blended then.
     val shiftMs = (delta - planned) * 1000.0 / rate
-    if (abs(shiftMs) > gIn.period / 4) {
+    // Where either song's beats did not keep to a line, the beat tracker's placement (one beat list
+    // against the other) is the one not to trust: a song read at 190 bpm placed the next one a
+    // third of a beat off. The grids (its beats folded over the whole blend) place it then, and the
+    // checked tries below decide whether it locks.
+    val trackerTrusted = !outFit.rmsMs.isNaN() && !incFit.rmsMs.isNaN()
+    if (!trackerTrusted && abs(shiftMs) > gIn.period / 4) {
+      log("placed on the grids, %+.0f ms from the beat tracker (its beats are uneven)".format(shiftMs))
+      planned = delta
+    }
+    if (abs(shiftMs) > gIn.period / 4 && trackerTrusted) {
       return null to "the kick grids moved the next song %+.0f ms from the beat tracker (over a quarter beat)".format(shiftMs)
     }
     var tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
@@ -476,8 +551,8 @@ object BlendRenderer {
         return centre * (1 + i * step) to i
       }
       // At the edge of the search the onsets fold no sharper there than anywhere: no tempo to trust.
-      val (coarse, ci) = best(periodGuess, 0.001, 10)
-      if (abs(ci) == 10) continue
+      val (coarse, ci) = best(periodGuess, 0.001, 20)
+      if (abs(ci) == 20) continue
       val mid = best(coarse, 0.0001, 10).first
       val fine = best(mid, 0.00002, 5).first
       val f = fold(o, fine)
@@ -630,7 +705,8 @@ object BlendRenderer {
     return mix(
       src, plan, tl, kT, lFrames, incOffset, curves, 0,
       synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = (plan.overlapMs * plan.beatFraction).toDouble().coerceIn(250.0, 1_500.0),
-      report = "$why over %.1f s".format(lenMs / 1000.0),
+      // Not a format string with the reason in it: "tempos 7.9 % apart" broke it.
+      report = why + " over %.1f s".format(lenMs / 1000.0),
     )
   }
 
@@ -878,8 +954,9 @@ object BlendRenderer {
 
   /**
    * A tempo from the median spacing alone (the grid will say whether it holds). Beats missed or
-   * doubled here and there move that median: off [hintMs] (the analysis' beat, or a half or double
-   * of it) by over [HINT_TOLERANCE], the analysis' beat is taken, which the grid then refines.
+   * doubled here and there move that median (190 bpm read on a 140 bpm song): given [hintMs], the
+   * analysis' beat (measured on the whole song; its half or double nearest the median) is taken,
+   * and the grid refines it.
    */
   private fun roughFit(beats: DoubleArray, hintMs: Double? = null): Fit? {
     if (beats.size < 12) return null
@@ -887,7 +964,7 @@ object BlendRenderer {
     if (p < 250.0 || p > 1_500.0) return null
     if (hintMs != null) {
       val h = listOf(0.5, 1.0, 2.0).map { hintMs * it }.filter { it in 250.0..1_500.0 }.minByOrNull { abs(p / it - 1) }
-      if (h != null && abs(p / h - 1) > HINT_TOLERANCE) return Fit(h, Double.NaN, beats.size)
+      if (h != null) return Fit(h, Double.NaN, beats.size)
     }
     return Fit(p, Double.NaN, beats.size)
   }

@@ -47,7 +47,13 @@ class BlendBench {
     // Pairs a DJ would beat-match: of the first songs of each folder, those whose tempos are within
     // 3 % (or double/half), closest first, each song used once.
     val scan = System.getProperty("mix.scan")?.toIntOrNull() ?: 14
+    // -Pmix.chain=true: each song into the next one by name, as a queue played them.
+    val chain = System.getProperty("mix.chain") == "true"
     val pairs =
+      if (chain) dirs.flatMap { d ->
+        val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name } ?: emptyList()
+        files.zipWithNext()
+      }.take(maxPairs) else
       dirs.flatMap { d ->
         val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name }?.take(scan) ?: emptyList()
         val bpm = files.mapNotNull { f -> runCatching { analyze(decode(f.path))?.bpm }.getOrNull()?.let { f to it.toDouble() } }
