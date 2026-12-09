@@ -1,5 +1,6 @@
 package echo.music.iad1tya.playback.mix
 
+import echo.music.iad1tya.playback.audio.BeatAnalyzer
 import echo.music.iad1tya.playback.audio.BeatTracker
 import echo.music.iad1tya.playback.audio.MonoPcm
 import echo.music.iad1tya.playback.crossfade.AutomixPlanner
@@ -100,6 +101,14 @@ object BlendRenderer {
   const val TAIL_MS = 10_000L
   /** How much of the next song is decoded before its planned start (the placement moves it). */
   const val INCOMING_LEAD_MS = 1_000L
+  private const val ONSET_LAG_MS = 120L
+  private const val END_LAG_MS = 150L
+  private const val EXIT_PRE_EXTRA_MS = 14_000L
+  private const val EXIT_POST_EXTRA_MS = 22_000L
+  /** How far past its planned entry an exit looks for the next song's first line. */
+  private const val ENTRY_SEARCH_MS = 24_000L
+  /** The voice detector for exits (the phone's Silero); null leaves the plan's points as they are. */
+  @Volatile var voices: (() -> echo.music.iad1tya.playback.audio.VocalDetector?) = { BeatAnalyzer.vocals }
   const val MAX_STRETCH = 0.06
   const val TARGET_P95_MS = 14.0
   /** Bench only (-Pmix.force=true): keep the closest try whatever it measures, to hear it. */
@@ -128,12 +137,23 @@ object BlendRenderer {
   const val LONG_FADE_MS = 16_000L
 
 
-  /** How much of the outgoing song the caller decodes, from [AutomixPlanner.Plan.triggerMs] - [PRE_MS]. */
-  fun outLengthMs(plan: AutomixPlanner.Plan): Long = PRE_MS + (plan.overlapMs * (1 + MAX_STRETCH)).toLong() + 3_000L
+  /**
+   * How much of the outgoing song before the trigger the caller decodes: [PRE_MS], and for an exit
+   * enough more to move it back to the start of a line it fell in the middle of (a verse of 20 s).
+   */
+  fun preMs(plan: AutomixPlanner.Plan): Long = PRE_MS + if (plan.style == AutomixPlanner.Style.ECHO_OUT) EXIT_PRE_EXTRA_MS else 0L
+
+  /** How much of the outgoing song the caller decodes, from [AutomixPlanner.Plan.triggerMs] - [preMs]. */
+  fun outLengthMs(plan: AutomixPlanner.Plan): Long =
+    preMs(plan) + (plan.overlapMs * (1 + MAX_STRETCH)).toLong() + 3_000L +
+      // And after: an exit inside a verse that never pauses moves past its end.
+      (if (plan.style == AutomixPlanner.Style.ECHO_OUT) EXIT_POST_EXTRA_MS else 0L)
 
   /** How much of the next song the caller decodes, from its start - [INCOMING_LEAD_MS]. */
   fun incLengthMs(plan: AutomixPlanner.Plan): Long =
-    INCOMING_LEAD_MS + (plan.overlapMs * (1 + MAX_STRETCH) * maxOf(1f, plan.incomingSpeed)).toLong() + TAIL_MS + 3_000L
+    INCOMING_LEAD_MS + (plan.overlapMs * (1 + MAX_STRETCH) * maxOf(1f, plan.incomingSpeed)).toLong() + TAIL_MS + 3_000L +
+      // An exit may land the next song later, on its first line after an intro.
+      (if (plan.style == AutomixPlanner.Style.ECHO_OUT) ENTRY_SEARCH_MS else 0L)
 
   fun render(
     src: BlendSources,
@@ -794,8 +814,42 @@ object BlendRenderer {
     // Where the plan hands over: its swap, or the end of the blend when the next song's drop (or
     // first line) lands there — the phrase boundary, not a bar before it in the middle of a chorus.
     val at = if (plan.dropOnCue) 1f else plan.bassSwapAt
-    val landOutMs = plan.triggerMs + at * plan.overlapMs
-    val landInMs = plan.incomingStartMs + at * plan.overlapMs * plan.incomingSpeed
+    var landOutMs = (plan.triggerMs + at * plan.overlapMs).toDouble()
+    var landInMs = (plan.incomingStartMs + at * plan.overlapMs * plan.incomingSpeed).toDouble()
+    // On the voices as the decoded audio has them (the plan only knows the first and the last line):
+    // the exit off a line still running, the entry on the next song's first line, and open for the
+    // word it starts a little before its bar.
+    var openMs = 0.0
+    var voiceNote = ""
+    voices()?.let { det ->
+      val outV = voiceRanges(det, src.out, src.outFrames, src.outStartFrame, rate)
+      val inV = voiceRanges(det, src.inc, src.incFrames, src.incStartFrame, rate)
+      val bufStartMs = src.outStartFrame * 1000.0 / rate
+      val outEndMs = (src.outStartFrame + src.outFrames) * 1000.0 / rate
+      exitOffLine(outV, landOutMs, beatMs, bufStartMs + MATCH_ROOM_MS + 8 * beatMs, minOf(outEndMs - 3 * beatMs, outSongEndMs - beatMs - HANDOVER_SLACK_MS))?.let { moved ->
+        voiceNote += "; exit moved %+.1f s off a line".format((moved - landOutMs) / 1000)
+        landOutMs = moved
+      }
+      val inBeat = plan.incomingBeatMs
+      val inEndMs = (src.incStartFrame + src.incFrames) * 1000.0 / rate
+      if (inBeat > 0) {
+        entryOnLine(inV, landInMs, inBeat, inEndMs - 6 * inBeat - TAIL_MS)?.let { moved ->
+          voiceNote += "; entry moved %+.1f s onto its first line".format((moved - landInMs) / 1000)
+          landInMs = moved
+        }
+      }
+      // A first word just before the bar (a pickup): the next song open from it.
+      val pickup = inV.firstOrNull { it.first < landInMs - 40 && it.last > landInMs && it.first > landInMs - 1.5 * (if (inBeat > 0) inBeat else beatMs) }
+      if (pickup != null) {
+        openMs = landInMs - pickup.first + 120.0
+        voiceNote += "; open %.0f ms early for its first word".format(openMs)
+      } else if (inV.any { it.first >= landInMs - 40 && it.first < landInMs + (if (inBeat > 0) inBeat else beatMs) }) {
+        // A line starting right on (or just after) the bar: its first word is often on the pickup,
+        // softer than the detector hears it. Open half a beat early.
+        openMs = 0.5 * (if (inBeat > 0) inBeat else beatMs)
+        voiceNote += "; open half a beat early for a line on the bar"
+      }
+    }
     var beatsAfter = 4
     while (beatsAfter > 1 && landOutMs + beatsAfter * beatMs + HANDOVER_SLACK_MS > outSongEndMs) beatsAfter--
     val e = (ms(landOutMs.roundToLong(), rate) - src.outStartFrame).toInt()
@@ -815,6 +869,10 @@ object BlendRenderer {
     if (ms(landInMs.roundToLong(), rate) < src.incStartFrame) return null
     val one = 1f / (lead + beatsAfter)
     val land = lead * one
+    // Where the next song is whole: on the landing, or before it for a first word on a pickup; the
+    // outgoing song's dry sound is gone by then (its echo rings on).
+    val inOpen = land - maxOf(0.1f * one, (openMs / beatMs).toFloat() * one)
+    val early = openMs > 0
     // The exit's effect (the planner varies it): the echo, a turntable stop on the last beat, a
     // high-pass sweep over the whole build, or a beat roll into the one.
     val fx = when (plan.fx) {
@@ -826,16 +884,16 @@ object BlendRenderer {
     val curves = { p: Float ->
       val m = AutomixPlanner.Mix(
         outGain = 1f - smoothstep(ramp(p, land - 0.5f * one, land + one)),
-        inGain = 0.3f * smoothstep(ramp(p, land - 2 * one, land - 0.1f * one)) + 0.7f * smoothstep(ramp(p, land - 0.1f * one, land)),
+        inGain = 0.3f * smoothstep(ramp(p, inOpen - 2 * one, inOpen)) + 0.7f * smoothstep(ramp(p, inOpen, inOpen + 0.08f * one)),
         outEcho = if (p >= land - one && p <= land) 0.8f else 0f,
         outBassCut = smoothstep(ramp(p, land - 4 * one, land - one)),
         outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)) + 0.3f * smoothstep(ramp(p, land - one, land)),
         outLowPass = 0.6f * smoothstep(ramp(p, land, 1f)),
-        inBassCut = 1f - smoothstep(ramp(p, land - 0.1f * one, land + 0.15f * one)),
-        inHighPass = 0.65f * (1f - smoothstep(ramp(p, land - 0.1f * one, land))),
-        inMidCut = 0.5f * (1f - smoothstep(ramp(p, land - 0.1f * one, land))),
+        inBassCut = 1f - smoothstep(ramp(p, inOpen, inOpen + 0.1f * one)),
+        inHighPass = 0.65f * (1f - smoothstep(ramp(p, inOpen, inOpen + 0.08f * one))),
+        inMidCut = 0.5f * (1f - smoothstep(ramp(p, inOpen, inOpen + 0.08f * one))),
       )
-      when (fx) {
+      val fxed = when (fx) {
         AutomixPlanner.Fx.TAPE_STOP -> m.copy(
           outEcho = 0f,
           outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)),
@@ -855,6 +913,10 @@ object BlendRenderer {
         )
         else -> m
       }
+      // The outgoing voice never over the next one's: its dry sound out by the next song's opening
+      // (a quarter beat after the landing at the latest).
+      val dryOut = if (early) inOpen + 0.05f * one else land + 0.25f * one
+      fxed.copy(outGain = fxed.outGain * (1f - smoothstep(ramp(p, dryOut - 0.15f * one, dryOut))))
     }
     val tl = outgoingTimeline(src, start, 1.0, lFrames + 3 * rate)
     if (fx == AutomixPlanner.Fx.ROLL) roll(tl, e, b)
@@ -865,8 +927,55 @@ object BlendRenderer {
     }
     return mix(
       src, plan, tl, start, lFrames, incOffset, curves, echoFrames,
-      synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = "$why, ${fx.name.lowercase().replace('_', ' ')}, $lead beats of build",
+      synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = "$why, ${fx.name.lowercase().replace('_', ' ')}, $lead beats of build$voiceNote",
     )
+  }
+
+  /** The voice ranges (song ms, 200 ms or longer) of a decoded piece. */
+  private fun voiceRanges(det: echo.music.iad1tya.playback.audio.VocalDetector, pcm: FloatArray, frames: Int, startFrame: Long, rate: Int): List<LongRange> {
+    if (frames <= 0) return emptyList()
+    val mono = FloatArray(frames) { (pcm[it * 2] + pcm[it * 2 + 1]) / 2 }
+    val off = startFrame * 1000 / rate
+    return runCatching { det.vocals(MonoPcm(mono, rate)) }.getOrDefault(emptyList())
+      .filter { it.last - it.first >= 200 }
+      // Silero's probability crosses 0.5 a little after a word starts over a beat, and stays over it
+      // a little after the last one ends: onsets back 120 ms, ends back 150 ms.
+      .map { (it.first + off - ONSET_LAG_MS)..(it.last + off - END_LAG_MS) }
+  }
+
+  /**
+   * An exit at [landMs] inside a line (a voice from over a quarter beat before it to half a beat
+   * after): the nearest bar (whole bars of [beatMs]) within [minMs, maxMs] that no line runs
+   * across, earlier first at each distance (the line's start, not the middle of the verse it opens),
+   * else after it (a verse rapped without a pause, left at its end). Null: as planned.
+   */
+  internal fun exitOffLine(v: List<LongRange>, landMs: Double, beatMs: Double, minMs: Double, maxMs: Double): Double? {
+    // A line's last word may end just past the bar (thrown into the echo); its first may not start before it.
+    fun across(t: Double) = v.any { it.first < t - beatMs / 4 && it.last > t + beatMs / 2 }
+    if (v.none { it.first < landMs - beatMs / 4 && it.last > landMs + beatMs / 2 }) return null
+    val bar = 4 * beatMs
+    // Up to ten bars either way: a 16-bar verse is left at its start or its end.
+    for (k in 1..10) {
+      for (t in listOf(landMs - k * bar, landMs + k * bar)) {
+        if (t < minMs || t > maxMs) continue
+        if (!across(t)) return t
+      }
+    }
+    return null
+  }
+
+  /**
+   * The next song's entry at [landMs] with its first line far after (an intro): moved by whole bars
+   * of [beatMs] to the bar its first line starts on (or just after it, a word on the pickup), within
+   * [maxMs]. Null when a line starts within two bars of it, none comes, or none fits.
+   */
+  internal fun entryOnLine(v: List<LongRange>, landMs: Double, beatMs: Double, maxMs: Double): Double? {
+    val bar = 4 * beatMs
+    val first = v.firstOrNull { it.last > landMs - 1.5 * beatMs && it.last - it.first >= 600 } ?: return null
+    if (first.first < landMs + 2 * bar) return null
+    val n = kotlin.math.ceil((first.first - 0.75 * beatMs - landMs) / bar)
+    val t = landMs + n * bar
+    return if (t <= maxMs) t else null
   }
 
   /**

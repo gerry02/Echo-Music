@@ -116,8 +116,16 @@ class BlendBench {
           log("$tag: no plan")
           continue
         }
+        run {
+          val at = if (plan.dropOnCue) 1f else plan.bassSwapAt
+          val landOut = plan.triggerMs + at * plan.overlapMs
+          val landIn = plan.incomingStartMs + at * plan.overlapMs * plan.incomingSpeed
+          log("$tag: lands out %.2f s, in %.2f s (beat out %.0f ms, in %.0f ms); voice out near: %s; voice in near: %s".format(
+            landOut / 1000, landIn / 1000, ra.let { 60_000.0 / it.bpm }, rb.let { 60_000.0 / it.bpm },
+            voiceNear(a, landOut.toLong()), voiceNear(b, landIn.toLong())))
+        }
         // The windows the phone decodes (IncomingDecoder from these starts, these lengths).
-        val outFrom = (plan.triggerMs - BlendRenderer.PRE_MS).coerceAtLeast(0)
+        val outFrom = (plan.triggerMs - BlendRenderer.preMs(plan)).coerceAtLeast(0)
         val incFrom = (plan.incomingStartMs - BlendRenderer.INCOMING_LEAD_MS).coerceAtLeast(0)
         val src =
           BlendSources(
@@ -319,6 +327,16 @@ class BlendBench {
     val v = silero.vocals(m)
     val cover = v.sumOf { it.last - it.first } / 300.0
     return "%.0f %% of its last 30 s, %d ranges, %d of 1.5 s+".format(cover, v.size, v.count { it.last - it.first >= 1_500 })
+  }
+
+  /** Silero's voice ranges within 10 s of [atMs], in song seconds. */
+  private fun voiceNear(x: FloatArray, atMs: Long): String {
+    val frames = x.size / 2
+    val from = ((atMs - 10_000).coerceAtLeast(0) * rate / 1000).toInt().coerceIn(0, frames)
+    val to = ((atMs + 10_000) * rate / 1000).toInt().coerceIn(from, frames)
+    val m = MonoPcm(FloatArray(to - from) { (x[(from + it) * 2] + x[(from + it) * 2 + 1]) / 2 }, rate)
+    val off = from * 1000L / rate
+    return silero.vocals(m).joinToString(" ") { "%.2f-%.2f".format((off + it.first) / 1000.0, (off + it.last) / 1000.0) }.ifEmpty { "none" }
   }
 
   private fun slice(x: FloatArray, fromMs: Long, lenMs: Long): FloatArray {

@@ -6601,7 +6601,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       if (reused) previous!!.job else scope.async(analysisDispatcher) {
         runCatching {
             val cancelled = { !isActive }
-            val outFrom = (t.triggerMs - echo.music.iad1tya.playback.mix.BlendRenderer.PRE_MS).coerceAtLeast(0)
+            val outFrom = (t.triggerMs - echo.music.iad1tya.playback.mix.BlendRenderer.preMs(t)).coerceAtLeast(0)
             val incFrom = (t.incomingStartMs - echo.music.iad1tya.playback.mix.BlendRenderer.INCOMING_LEAD_MS).coerceAtLeast(0)
             // A decode that fails (its bytes not cached yet, a stream URL that expired) is tried
             // again after fetching the song's start once more, rather than losing the transition.

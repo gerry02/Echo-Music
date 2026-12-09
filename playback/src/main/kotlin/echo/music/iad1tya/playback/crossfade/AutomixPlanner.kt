@@ -208,6 +208,8 @@ object AutomixPlanner {
     val incomingSpeed: Float = 1f,
     /** Real time over which the incoming song returns to speed 1 after the blend. */
     val restoreMs: Long = 0L,
+    /** The next song's beat (ms, at its own tempo), where known: an exit's renderer moves its entry by its bars. */
+    val incomingBeatMs: Double = 0.0,
     /** Blend progress (0..1) where the basslines swap, on a bar. */
     val bassSwapAt: Float = 0.5f,
     /** One beat as a fraction of the blend: how fast the bass swap goes. */
@@ -1058,6 +1060,7 @@ object AutomixPlanner {
       overlapMs = (echoBeats * period).roundToLong(),
       incomingSpeed = speed,
       restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * period).roundToLong(),
+      incomingBeatMs = incoming.periodMs,
       bassSwapAt = leadBeats.toFloat() / echoBeats,
       beatFraction = 1f / echoBeats,
       filters = true,

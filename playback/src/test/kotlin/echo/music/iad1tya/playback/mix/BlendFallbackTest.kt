@@ -26,7 +26,7 @@ class BlendFallbackTest {
 
   private fun render(club: Boolean): RenderedBlend? {
     val p = plan(club)
-    val outFrom = p.triggerMs - BlendRenderer.PRE_MS
+    val outFrom = p.triggerMs - BlendRenderer.preMs(p)
     val incFrom = p.incomingStartMs - BlendRenderer.INCOMING_LEAD_MS
     val src =
       BlendSources(
