@@ -6619,7 +6619,11 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
                 }
                 if (!isActive) return null
                 automixLog("mix: decoding $id for the render failed (try ${attempt + 1}), fetching it again")
-                if (id == plan.nextId) withTimeoutOrNull(MIX_PREPARE_TIMEOUT_MS) { prepareNextForMix(id) }
+                // The outgoing song too: just handed over to, the player has buffered only its start,
+                // and its blend is near its end ("the outgoing song could not be decoded").
+                withTimeoutOrNull(MIX_PREPARE_TIMEOUT_MS) {
+                  prepareNextForMix(id, if (id == plan.nextId) MIX_PREFETCH_BYTES else MIX_OUTGOING_FETCH_BYTES)
+                }
                 delay(1_500)
               }
               return null
@@ -7122,9 +7126,12 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       return false
     }
     val scored = ids.indices.filter { tracks[it] != null }
-    fun describe(i: Int) = "${ids[i]} " + "%.0f bpm %.1f".format(tracks[i]!!.bpm, AutomixPlanner.mixScore(outTrack, tracks[i]))
+    // Tier: 2 beat-matched transition placed, 1 tempos close but none placed, 0 neither.
+    val tierOf = scored.associateWith { AutomixPlanner.mixTier(outTrack, tracks[it]) }
+    fun describe(i: Int) = "${ids[i]} " + "%.0f bpm t%d %.1f".format(tracks[i]!!.bpm, tierOf[i] ?: 0, AutomixPlanner.mixScore(outTrack, tracks[i]))
     val scores =
-      scored.sortedByDescending { AutomixPlanner.mixScore(outTrack, tracks[it]) }.take(4).joinToString(", ") { describe(it) }
+      scored.sortedWith(compareByDescending<Int> { tierOf[it] ?: 0 }.thenByDescending { AutomixPlanner.mixScore(outTrack, tracks[it]) })
+        .take(4).joinToString(", ") { describe(it) }
     val best = AutomixPlanner.pickBestNext(outTrack, tracks)
     if (best == null) {
       automixLog(
@@ -8145,6 +8152,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     private const val ANALYSIS_RESOLVE_TIMEOUT_MS = 20_000L
     /** The head of the next song fetched for a blend the prefetcher had not reached yet. */
     private const val MIX_PREFETCH_BYTES = 6L * 1024 * 1024
+    /** The outgoing song fetched for its render: its blend is near its end, past what the player buffered. */
+    private const val MIX_OUTGOING_FETCH_BYTES = 24L * 1024 * 1024
     /** How long a blend waits for those bytes before falling back to a plain transition. */
     private const val MIX_PREPARE_TIMEOUT_MS = 20_000L
     /** Decodes of a song for a render before the transition goes plain. */
@@ -8373,7 +8382,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
    * to be armed: the mixer decodes the bytes the player will play, and a song the prefetcher has
    * not reached yet would otherwise leave it nothing to decode (a plain crossfade).
    */
-  private suspend fun prepareNextForMix(mediaId: String) {
+  private suspend fun prepareNextForMix(mediaId: String, bytes: Long = MIX_PREFETCH_BYTES) {
     if (mediaId.isLocalMediaId()) return
     if (!hasYouTubeFallback(mediaId)) return
     val quality = getEffectiveAudioQuality()
@@ -8409,15 +8418,15 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           }
         }
     automixLog(
-      "mix: fetching the first ${MIX_PREFETCH_BYTES / (1024 * 1024)} MB of $mediaId for the blend",
+      "mix: fetching the first ${bytes / (1024 * 1024)} MB of $mediaId for the blend",
     )
     // The reads block: off the main thread (runMix runs on the service's main scope).
-    val ok = withContext(Dispatchers.IO) { prefetchStreamBytes(resolved, mediaId, MIX_PREFETCH_BYTES) }
+    val ok = withContext(Dispatchers.IO) { prefetchStreamBytes(resolved, mediaId, bytes) }
     // A link kept from an earlier resolution can be expired, and YouTube answers it with a 403 at
     // once: the player would resolve it again anyway, so this is done once here too.
     if (!ok) resolveNow()?.let { fresh ->
       automixLog("mix: fetching $mediaId again on a fresh link, the cached one was refused")
-      withContext(Dispatchers.IO) { prefetchStreamBytes(fresh, mediaId, MIX_PREFETCH_BYTES) }
+      withContext(Dispatchers.IO) { prefetchStreamBytes(fresh, mediaId, bytes) }
     }
   }
 

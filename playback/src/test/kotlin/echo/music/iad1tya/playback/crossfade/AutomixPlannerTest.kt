@@ -398,6 +398,21 @@ class AutomixPlannerTest {
   }
 
   @Test
+  fun aCloseTempoBeatsACompatibleKeyFarInTheStretch() {
+    // The phone's techno queue: 139 bpm out; 147 bpm in a compatible key was moved up over three
+    // songs at 138-140 bpm, and the pair could not be beat-matched.
+    val out = track(bpm = 139f, confidence = 0.62f).copy(keyPitchClass = 9, keyIsMinor = true)
+    val farKey = track(bpm = 147f).copy(keyPitchClass = 0, keyIsMinor = false)
+    val close = track(bpm = 138f).copy(keyPitchClass = 3, keyIsMinor = false)
+    // One of the two 0.7 % away, never the one 5.9 % away.
+    val picked = AutomixPlanner.pickBestNext(out, listOf(track(bpm = 100f), farKey, close, track(bpm = 140f).copy(keyPitchClass = 3, keyIsMinor = false)))
+    assertTrue(picked == 2 || picked == 3)
+    // Past the renderer's stretch (8 % apart): never ahead of a song it can beat-match.
+    assertEquals(0, AutomixPlanner.mixTier(out, track(bpm = 151f)))
+    assertEquals(2, AutomixPlanner.mixTier(out, close))
+  }
+
+  @Test
   fun twoVoicesAreNeverLaidOverEachOther() {
     // The outgoing song sings until 188 s: the blend's swap (after which it fades) comes after.
     val singer = track(mixOut = 166_250).copy(lastVocalMs = 188_000)

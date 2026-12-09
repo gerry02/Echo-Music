@@ -813,9 +813,11 @@ object AutomixPlanner {
     var score = 0f
     if (out.hasBeat && candidate.hasBeat) {
       val off = abs(foldRatio(out.bpm / candidate.bpm) - 1f)
-      // A tempo match is only worth what the two grids are worth (a shaky grid drifts in a blend).
-      val sure = minOf(out.confidence, candidate.confidence).coerceIn(0.5f, 1f)
-      if (off <= MAX_TEMPO_CHANGE) score += (2f - off / MAX_TEMPO_CHANGE) * sure
+      // A tempo match is only worth what the two grids are worth (a shaky grid drifts in a blend),
+      // and it falls fast with the stretch: a compatible key at 5.9 % apart beat three songs at
+      // under 1 %, and that pair could not be beat-matched on the phone.
+      val sure = minOf(out.confidence, candidate.confidence).coerceIn(0.8f, 1f)
+      if (off <= SYNC_TEMPO_CHANGE) score += 3f * (1f - off / SYNC_TEMPO_CHANGE) * sure
     }
     if (keysCompatible(out, candidate) == true) score += 1f
     // The energy carries on (DJ mix studies: sets ride an energy line, a sudden fall empties the
@@ -842,9 +844,28 @@ object AutomixPlanner {
    */
   fun pickBestNext(out: Track, candidates: List<Track?>): Int? {
     if (candidates.size < 2) return null
+    // What the engine can actually do comes first (a beat-matched transition the planner places
+    // and the renderer can lock), then how well it fits (tempo, key, energy).
+    val tiers = candidates.map { mixTier(out, it) }
     val scores = candidates.map { mixScore(out, it) }
-    val best = scores.indices.maxByOrNull { scores[it] } ?: return null
-    return if (best != 0 && scores[best] >= scores[0] + CLEARLY_BETTER) best else null
+    val best = candidates.indices.maxWithOrNull(compareBy<Int>({ tiers[it] }, { scores[it] })) ?: return null
+    if (best == 0) return null
+    return if (tiers[best] > tiers[0] || scores[best] >= scores[0] + CLEARLY_BETTER) best else null
+  }
+
+  /** Tempos apart the renderer still beat-matches (its stretch limit, BlendRenderer.MAX_STRETCH). */
+  const val SYNC_TEMPO_CHANGE = 0.06f
+
+  /**
+   * What the engine can do with [candidate] after [out]: 2, a beat-matched transition the planner
+   * places (a blend, or a sung song's exit on the beat) within the renderer's stretch; 1, tempos
+   * that close but nothing placed; 0, neither (a fade or an echo at its own tempo at best).
+   */
+  fun mixTier(out: Track, candidate: Track?): Int {
+    if (candidate == null || !out.hasBeat || !candidate.hasBeat) return 0
+    if (abs(foldRatio(out.bpm / candidate.bpm) - 1f) > SYNC_TEMPO_CHANGE) return 0
+    val p = runCatching { plan(out, candidate, positionMs = 0L, fadeMs = 8_000L, tailRoomMs = 7_000L) }.getOrNull()
+    return if (p != null && (p.style == Style.BEAT_MATCH || p.style == Style.ECHO_OUT)) 2 else 1
   }
 
   /** How much better a candidate must mix to be worth moving up: a key, or a closer tempo. */
@@ -929,8 +950,11 @@ object AutomixPlanner {
     // completely off at the end"). Its length follows the worse of the two confidences, and a beat
     // too uncertain for a blend is not blended at all — the echo out and the cut are on the beat and
     // need no common tempo, so they say it better than a six-second snatch.
+    // The rendered blend measures both songs' beats on the decoded audio, corrects the drift and
+    // checks the lock (a long fade when it cannot): a grid of 0.62 on steady 4/4 techno left a pair
+    // 0.7 % apart to a plain fade. Only a grid this shaky is not blended.
     val beatConfidence = minOf(out.confidence, incoming.confidence)
-    if (beatConfidence < 0.75f) return null
+    if (beatConfidence < 0.5f) return null
     if (beatConfidence < 0.9f) beats = minOf(beats, 32)
     // Start on the outro if there is one, else as late as a whole blend still fits; never
     // before the song's last minute.
@@ -1462,7 +1486,9 @@ object AutomixPlanner {
         // differently in the log: tempos far apart, or a blend that no longer fits before the end.
         abs(unstretched(foldRatio(out.bpm / incoming.bpm)) - 1f) > MAX_TEMPO_CHANGE ->
           "smooth: tempos too far apart"
-        else -> "smooth: no beat-matched blend could be placed (confidence %.2f/%.2f)".format(out.confidence, incoming.confidence)
+        // (The confidences for reading the log: a beat-matched blend needs 0.5 on both grids.)
+        else -> "smooth: no beat-matched blend could be placed (tempos %.1f %% apart; grid confidence %.2f/%.2f)".format(
+          abs(foldRatio(out.bpm / incoming.bpm) - 1f) * 100, out.confidence, incoming.confidence)
       },
     )
   }
