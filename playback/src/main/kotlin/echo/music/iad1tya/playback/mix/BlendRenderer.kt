@@ -94,6 +94,8 @@ object BlendRenderer {
   const val INCOMING_LEAD_MS = 1_000L
   const val MAX_STRETCH = 0.06
   const val TARGET_P95_MS = 14.0
+  /** Bench only (-Pmix.force=true): keep the closest try whatever it measures, to hear it. */
+  @Volatile var benchKeepClosest = false
   const val TARGET_MAX_MS = 20.0
   private const val ANALYSIS_RATE = 22_050
   private const val CHECK_RATE = 16_000
@@ -422,7 +424,7 @@ object BlendRenderer {
         bestP95 = p95
         best = Triple(r, delta, residuals to how)
       }
-      if (p95 <= NEAR_P95_MS && max <= NEAR_MAX_MS && p95 < nearP95) {
+      if ((benchKeepClosest || (p95 <= NEAR_P95_MS && max <= NEAR_MAX_MS)) && p95 < nearP95) {
         nearP95 = p95
         closest = Triple(r, delta, residuals to how)
       }
@@ -455,7 +457,7 @@ object BlendRenderer {
       accepted = true
       log("blend render: kept the best try that passed, p95 %.1f ms".format(bestP95))
     }
-    if (!accepted && timeUp()) closest?.let { (bR, bDelta, bRes) ->
+    if (!accepted && (timeUp() || benchKeepClosest)) closest?.let { (bR, bDelta, bRes) ->
       r = bR
       delta = bDelta
       residuals = bRes.first

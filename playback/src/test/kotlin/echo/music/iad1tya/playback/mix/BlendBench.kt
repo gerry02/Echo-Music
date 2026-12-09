@@ -49,6 +49,7 @@ class BlendBench {
     val scan = System.getProperty("mix.scan")?.toIntOrNull() ?: 14
     // -Pmix.chain=true: each song into the next one by name, as a queue played them.
     val chain = System.getProperty("mix.chain") == "true"
+    BlendRenderer.benchKeepClosest = System.getProperty("mix.force") == "true"
     val pairs =
       if (chain) dirs.flatMap { d ->
         val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name } ?: emptyList()
