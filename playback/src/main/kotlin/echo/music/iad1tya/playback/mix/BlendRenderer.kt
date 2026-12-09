@@ -835,8 +835,10 @@ object BlendRenderer {
       val inBeat = plan.incomingBeatMs
       val inEndMs = (src.incStartFrame + src.incFrames) * 1000.0 / rate
       if (inBeat > 0) {
-        entryOnLine(inV, landInMs, inBeat, inEndMs - 6 * inBeat - TAIL_MS)?.let { moved ->
-          voiceNote += "; entry moved %+.1f s onto its first line".format((moved - landInMs) / 1000)
+        val inStartMs = src.incStartFrame * 1000.0 / rate
+        (entryOnLine(inV, landInMs, inBeat, inEndMs - 6 * inBeat - TAIL_MS)
+          ?: entryAtVerseStart(inV, landInMs, inBeat, if (src.incStartFrame <= 0) 0.0 else inStartMs + 2 * inBeat))?.let { moved ->
+          voiceNote += "; entry moved %+.1f s onto the start of its lines".format((moved - landInMs) / 1000)
           landInMs = moved
         }
       }
@@ -899,11 +901,13 @@ object BlendRenderer {
     val curves = { p: Float ->
       val m = AutomixPlanner.Mix(
         outGain = 1f - (if (hasWord) 0.35f else 1f) * smoothstep(ramp(p, land - 0.5f * one, land + one)),
-        inGain = 0.3f * smoothstep(ramp(p, inOpen - 2 * one, inOpen)) + 0.7f * smoothstep(ramp(p, inOpen, inOpen + 0.08f * one)),
+        // The next song under the outgoing one's last bar already, thin (high-passed, its voice held
+        // back): a little of a blend even with the effect ("un minimo di blend").
+        inGain = 0.4f * smoothstep(ramp(p, inOpen - 4 * one, inOpen)) + 0.6f * smoothstep(ramp(p, inOpen, inOpen + 0.08f * one)),
         outEcho = if (p >= land - one && p <= maxOf(land, wordEnd)) 0.8f else 0f,
         outBassCut = smoothstep(ramp(p, land - 4 * one, land - one)),
         outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)) + 0.3f * smoothstep(ramp(p, land - one, land)),
-        outLowPass = 0.6f * smoothstep(ramp(p, land, 1f)),
+        outLowPass = 0.7f * smoothstep(ramp(p, land, land + 1.5f * one)),
         inBassCut = 1f - smoothstep(ramp(p, inOpen, inOpen + 0.1f * one)),
         inHighPass = 0.65f * (1f - smoothstep(ramp(p, inOpen, inOpen + 0.08f * one))),
         inMidCut = 0.5f * (1f - smoothstep(ramp(p, inOpen, inOpen + 0.08f * one))),
@@ -919,20 +923,26 @@ object BlendRenderer {
           // The last word left in a short echo, the sweep's own tail.
           outEcho = if (hasWord && p >= wordEnd - 0.5f * one && p <= wordEnd) 0.6f else 0f,
           outHighPass = 0.9f * smoothstep(ramp(p, 0f, land)),
-          outGain = 1f - smoothstep(ramp(p, land - 0.3f * one, wordEnd + 0.5f * one)),
+          outGain = 1f - smoothstep(ramp(p, land - 0.3f * one, wordEnd + 2.5f * one)),
         )
         AutomixPlanner.Fx.ROLL -> m.copy(
           // The roll itself is in the timeline (below); the last eighths ring on in the echo.
           outEcho = if (p >= land - 0.25f * one && p <= land) 0.7f else 0f,
           outHighPass = 0.2f * smoothstep(ramp(p, 0f, land - 2 * one)) + 0.45f * smoothstep(ramp(p, land - 2 * one, land)),
-          outGain = 1f - smoothstep(ramp(p, land - 0.05f * one, land + 0.2f * one)),
+          outGain = 1f - 0.6f * smoothstep(ramp(p, land - 0.05f * one, land + 0.2f * one)),
         )
         else -> m
       }
       // The outgoing dry sound out over 0.4 beat once its last word has ended (into its echo); with
       // no word there, by the next song's opening (a quarter beat after the landing at the latest).
+      // Then not gone at once: its beat stays under the next song for two beats more, dulled, its
+      // voice (the mids) out, fading away.
       val dryFrom = if (hasWord) wordEnd else if (early) inOpen - 0.35f * one else land - 0.15f * one
-      fxed.copy(outGain = fxed.outGain * (1f - smoothstep(ramp(p, dryFrom, dryFrom + 0.4f * one))))
+      val wash = (1f - 0.65f * smoothstep(ramp(p, dryFrom, dryFrom + 0.4f * one))) * (1f - smoothstep(ramp(p, dryFrom + 0.4f * one, dryFrom + 2.4f * one)))
+      fxed.copy(
+        outGain = fxed.outGain * wash,
+        outMidCut = maxOf(fxed.outMidCut, 0.85f * smoothstep(ramp(p, dryFrom, dryFrom + 0.3f * one))),
+      )
     }
     val tl = outgoingTimeline(src, start, 1.0, lFrames + 3 * rate)
     if (fx == AutomixPlanner.Fx.ROLL) roll(tl, e, b)
@@ -994,6 +1004,27 @@ object BlendRenderer {
     val n = kotlin.math.ceil((first.first - 0.75 * beatMs - landMs) / bar)
     val t = landMs + n * bar
     return if (t <= maxMs) t else null
+  }
+
+  /**
+   * The next song's entry at [landMs] inside its lines (a verse that began before it: "Lifestyle"
+   * came in on its second line, the first lost): moved back by whole bars of [beatMs] to the bar its
+   * lines start on (a word on the pickup is opened for), not before [minMs]. The lines are the
+   * voices with gaps under a bar between them, running to within a bar before the entry.
+   */
+  internal fun entryAtVerseStart(v: List<LongRange>, landMs: Double, beatMs: Double, minMs: Double): Double? {
+    val bar = 4 * beatMs
+    // A line from over a beat before it (within a beat: a word on the pickup, opened for).
+    val before = v.filter { it.first < landMs - beatMs }
+    if (before.isEmpty() || before.last().last < landMs - bar) return null
+    var start = before.last().first.toDouble()
+    for (i in before.size - 2 downTo 0) {
+      if (start - before[i].last < bar) start = before[i].first.toDouble() else break
+    }
+    val n = kotlin.math.ceil((landMs - start - 0.1 * beatMs) / bar)
+    if (n < 1) return null
+    val t = landMs - n * bar
+    return if (t >= minMs) t else null
   }
 
   /**

@@ -36,3 +36,21 @@ class VoicePlacementTest {
     assertNull(BlendRenderer.entryOnLine(listOf(5_500L..9_000L), 5_130.0, beat, 40_000.0))
   }
 }
+
+class VerseStartTest {
+  private val beat = 642.0
+  private val bar = 4 * beat
+
+  @Test
+  fun anEntryOnTheSecondLineMovesBackToTheFirst() {
+    // "Lifestyle": lines from 1.80 s, the entry planned at 4.03 s.
+    val v = listOf(1_800L..3_710L, 3_940L..7_360L)
+    val t = BlendRenderer.entryAtVerseStart(v, 4_030.0, beat, 0.0)!!
+    assertEquals(4_030.0 - bar, t, 1.0)
+  }
+
+  @Test
+  fun anEntryAfterAnInstrumentalBarStays() {
+    assertNull(BlendRenderer.entryAtVerseStart(listOf(0L..900L, 3_940L..7_360L), 4_030.0, beat, 0.0))
+  }
+}
