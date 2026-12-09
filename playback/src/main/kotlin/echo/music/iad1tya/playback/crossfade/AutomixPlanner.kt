@@ -247,6 +247,8 @@ object AutomixPlanner {
     ECHO,
     /** The outgoing song slows to a stop like a turntable. */
     TAPE_STOP,
+    /** The outgoing song's last two beats rolled (1/2, 1/4, 1/8 of a beat), into the one (exits only). */
+    ROLL,
   }
 
   /**
@@ -1027,7 +1029,10 @@ object AutomixPlanner {
     // A sung outgoing song: left after its second-to-last chorus, and the next song under it only
     // for that chorus's last bar (never under the chorus itself).
     val sung = out.sung
-    val maxLead = if (sung) 4 else ECHO_LEAD_BEATS
+    // Two bars of the next song under it when its intro has no voice before its entry (its beat
+    // only, under the outgoing chorus's last bars); one bar when it sings straight away.
+    val inVoiceLate = incoming.firstVocalMs?.let { it >= entry - 500 } ?: false
+    val maxLead = if (sung) (if (inVoiceLate) 8 else 4) else ECHO_LEAD_BEATS
     val leadBeats =
       if (room < inBeat) {
         maxLead
@@ -1225,12 +1230,18 @@ object AutomixPlanner {
     if (plan.flavour != Flavour.NONE) return Fx.NONE
     val pool = if (plan.club) CLUB_FX else EXIT_FX
     // Seeded by the pair: the same two songs, the same effect; spread evenly over pairs.
-    return pool[kotlin.random.Random(out.durationMs * 1_000_003L + (incoming?.durationMs ?: 0L)).nextInt(pool.size)]
+    // The seed scrambled first (splitmix64): pairs of similar lengths drew the same effect (five
+    // tape stops in seven rap exits).
+    var z = out.durationMs * 1_000_003L + (incoming?.durationMs ?: 0L) + -0x61c8864680b583ebL
+    z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
+    z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
+    z = z xor (z ushr 31)
+    return pool[Math.floorMod(z, pool.size.toLong()).toInt()]
   }
 
   /** The effects of a club blend, and of an exit on the one (an echo out, or a blend not synced). */
   private val CLUB_FX = listOf(Fx.NONE, Fx.FILTER)
-  private val EXIT_FX = listOf(Fx.ECHO, Fx.TAPE_STOP, Fx.FILTER)
+  private val EXIT_FX = listOf(Fx.ECHO, Fx.TAPE_STOP, Fx.FILTER, Fx.ROLL)
 
   /**
    * The next song's build under the outgoing song from [fromMs] (a phrase start), its drop landing

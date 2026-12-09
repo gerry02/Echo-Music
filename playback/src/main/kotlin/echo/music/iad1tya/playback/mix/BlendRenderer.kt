@@ -800,11 +800,14 @@ object BlendRenderer {
     while (beatsAfter > 1 && landOutMs + beatsAfter * beatMs + HANDOVER_SLACK_MS > outSongEndMs) beatsAfter--
     val e = (ms(landOutMs.roundToLong(), rate) - src.outStartFrame).toInt()
     val b = (beatMs * rate / 1000).roundToInt()
-    // Four beats before the landing: the outgoing song loses its bass and thins out, its last beat
-    // goes into the echo; the next song fades up under it over the last two, thin and with no bass
-    // (its kick not against the outgoing one's), and takes over, bass and all, on the landing; the
-    // outgoing song fades out over the beat after, its repeats ringing on. No hard cut.
-    val lead = 4
+    // Two bars before the landing, a DJ's build: the outgoing song thins out under a rising
+    // high-pass and loses its bass over the last bar, so the next song's entry hits like a drop.
+    // The next song comes up thin over the last two beats (at its own tempo: low and high-passed,
+    // its kick not against the outgoing one's) and takes over, bass and all, on the landing; the
+    // outgoing song's tail (its repeats, darker each time) rings on over it for the beats after.
+    // Before, it was four beats and a plain echo ("belle ma un po' banali").
+    var lead = 8
+    if (e - lead * b < 0) lead = 4
     val start = e - lead * b
     if (start < 0 || e >= src.outFrames) return null
     val lFrames = b * (lead + beatsAfter)
@@ -812,43 +815,88 @@ object BlendRenderer {
     if (ms(landInMs.roundToLong(), rate) < src.incStartFrame) return null
     val one = 1f / (lead + beatsAfter)
     val land = lead * one
-    // The exit's effect (the planner varies it): the echo, a turntable stop on the last beat, or a
-    // high-pass sweep with no repeats. The next song lands the same way with each.
+    // The exit's effect (the planner varies it): the echo, a turntable stop on the last beat, a
+    // high-pass sweep over the whole build, or a beat roll into the one.
     val fx = when (plan.fx) {
       AutomixPlanner.Fx.TAPE_STOP -> AutomixPlanner.Fx.TAPE_STOP
       AutomixPlanner.Fx.FILTER -> AutomixPlanner.Fx.FILTER
+      AutomixPlanner.Fx.ROLL -> AutomixPlanner.Fx.ROLL
       else -> AutomixPlanner.Fx.ECHO
     }
     val curves = { p: Float ->
       val m = AutomixPlanner.Mix(
         outGain = 1f - smoothstep(ramp(p, land - 0.5f * one, land + one)),
-        inGain = smoothstep(ramp(p, land - 2 * one, land)),
+        inGain = 0.3f * smoothstep(ramp(p, land - 2 * one, land - 0.1f * one)) + 0.7f * smoothstep(ramp(p, land - 0.1f * one, land)),
         outEcho = if (p >= land - one && p <= land) 0.8f else 0f,
-        outBassCut = smoothstep(ramp(p, 0f, land - one)),
-        outHighPass = 0.6f * smoothstep(ramp(p, land - 2 * one, land)),
+        outBassCut = smoothstep(ramp(p, land - 4 * one, land - one)),
+        outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)) + 0.3f * smoothstep(ramp(p, land - one, land)),
+        outLowPass = 0.6f * smoothstep(ramp(p, land, 1f)),
         inBassCut = 1f - smoothstep(ramp(p, land - 0.1f * one, land + 0.15f * one)),
-        inHighPass = 0.5f * (1f - smoothstep(ramp(p, land - 2 * one, land))),
+        inHighPass = 0.65f * (1f - smoothstep(ramp(p, land - 0.1f * one, land))),
+        inMidCut = 0.5f * (1f - smoothstep(ramp(p, land - 0.1f * one, land))),
       )
       when (fx) {
         AutomixPlanner.Fx.TAPE_STOP -> m.copy(
           outEcho = 0f,
-          outHighPass = 0f,
+          outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)),
           outTapeRate = 1f - smoothstep(ramp(p, land - one, land)),
           outGain = 1f - smoothstep(ramp(p, land - 0.2f * one, land + 0.3f * one)),
         )
         AutomixPlanner.Fx.FILTER -> m.copy(
           outEcho = 0f,
-          outHighPass = 0.9f * smoothstep(ramp(p, land - 2 * one, land)),
+          outHighPass = 0.9f * smoothstep(ramp(p, 0f, land)),
           outGain = 1f - smoothstep(ramp(p, land - 0.3f * one, land + 0.5f * one)),
+        )
+        AutomixPlanner.Fx.ROLL -> m.copy(
+          // The roll itself is in the timeline (below); the last eighths ring on in the echo.
+          outEcho = if (p >= land - 0.25f * one && p <= land) 0.7f else 0f,
+          outHighPass = 0.2f * smoothstep(ramp(p, 0f, land - 2 * one)) + 0.45f * smoothstep(ramp(p, land - 2 * one, land)),
+          outGain = 1f - smoothstep(ramp(p, land - 0.05f * one, land + 0.2f * one)),
         )
         else -> m
       }
     }
     val tl = outgoingTimeline(src, start, 1.0, lFrames + 3 * rate)
+    if (fx == AutomixPlanner.Fx.ROLL) roll(tl, e, b)
+    val echoFrames = when (fx) {
+      AutomixPlanner.Fx.ECHO -> b / 2
+      AutomixPlanner.Fx.ROLL -> b / 4
+      else -> 0
+    }
     return mix(
-      src, plan, tl, start, lFrames, incOffset, curves, if (fx == AutomixPlanner.Fx.ECHO) b / 2 else 0,
-      synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = "$why, ${fx.name.lowercase().replace('_', ' ')}",
+      src, plan, tl, start, lFrames, incOffset, curves, echoFrames,
+      synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = "$why, ${fx.name.lowercase().replace('_', ' ')}, $lead beats of build",
     )
+  }
+
+  /**
+   * A beat roll on [tl] (the outgoing song, frame = song frame) into frame [land], [b] frames a
+   * beat: the beat two before the landing repeated half a beat at a time, then a quarter, then an
+   * eighth, each repeat faded in and out over 2 ms so no join clicks.
+   */
+  internal fun roll(tl: FloatArray, land: Int, b: Int) {
+    val from = land - 2 * b
+    if (from < 0 || land * 2 > tl.size) return
+    val src = tl.copyOfRange(from * 2, from * 2 + b * 2)
+    val edge = 96
+    var at = from
+    for ((len, count) in listOf(b / 2 to 2, b / 4 to 2, b / 8 to 4)) {
+      for (r in 0 until count) {
+        for (i in 0 until len) {
+          if (at + i >= land) break
+          val w = minOf(1f, (i + 1).toFloat() / edge, (len - i).toFloat() / edge)
+          tl[(at + i) * 2] = src[i * 2] * w
+          tl[(at + i) * 2 + 1] = src[i * 2 + 1] * w
+        }
+        at += len
+      }
+    }
+    // Rounding leaves a few frames before the landing: silence, under the echo.
+    while (at < land) {
+      tl[at * 2] = 0f
+      tl[at * 2 + 1] = 0f
+      at++
+    }
   }
 
   /** The plan's own curves, each song at its own tempo (a cut, a fade between beatless songs). */
