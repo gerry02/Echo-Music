@@ -111,6 +111,13 @@ object BlendRenderer {
   private const val MIN_DRIFT_MS = 4.0
   /** How far the stretched outgoing song may beat from the next one's period (~10 ms over 16 beats). */
   private const val MAX_GRID_MISMATCH = 0.001
+  /** Close enough to keep when the transition is due before a try reaches the target (ms). */
+  private const val NEAR_P95_MS = 15.0
+  private const val NEAR_MAX_MS = 25.0
+  /** How far a tempo from the median gap may be off the analysis' before the analysis' is taken. */
+  private const val HINT_TOLERANCE = 0.02
+  /** The fade a club blend falls back to when the beats cannot be locked (ms). */
+  const val LONG_FADE_MS = 16_000L
 
 
   /** How much of the outgoing song the caller decodes, from [AutomixPlanner.Plan.triggerMs] - [PRE_MS]. */
@@ -127,6 +134,12 @@ object BlendRenderer {
     /** Where the outgoing song ends (ms): the player must be moved before it gets there. */
     outSongEndMs: Long,
     log: (String) -> Unit = {},
+    /**
+     * The transition is due soon: the tries stop and the best one close enough is kept. On the phone
+     * a try takes 6-9 s, and a render still refining when the blend came was thrown away whole
+     * ("could not be rendered (36296 ms)") with a try under 15 ms already made.
+     */
+    timeUp: () -> Boolean = { false },
   ): RenderedBlend? {
     val rate = src.rate
     if (src.outFrames < rate * 2 || src.incFrames < rate * 2) return null
@@ -150,8 +163,12 @@ object BlendRenderer {
       incBeats = beats(tracker, incMono, incStartMs, plan.incomingStartMs - 1_000.0, plan.incomingStartMs + incSpan + 1_000.0)
       // The tempo itself comes from the grids (folded onsets); here only roughly, so beats a little
       // uneven (a fill, a beat the network doubled) still give it by their median spacing.
-      outFit = fit(outBeats) ?: roughFit(outBeats)
-      incFit = fit(incBeats) ?: roughFit(incBeats)
+      // The analysis' tempo, for when the beats are too uneven for a line: their median gap alone
+      // read 145.7 bpm on a 141 bpm song, and the pair was refused as "7.9 % apart".
+      val outHint = (plan.overlapMs * plan.beatFraction).toDouble().takeIf { it in 250.0..1_500.0 }
+      val incHint = outHint?.let { it * plan.incomingSpeed }
+      outFit = fit(outBeats) ?: roughFit(outBeats, outHint)
+      incFit = fit(incBeats) ?: roughFit(incBeats, incHint)
     }
     if (tracker != null) {
       fun info(b: DoubleArray, f: Fit?) =
@@ -161,10 +178,10 @@ object BlendRenderer {
     val bothBeat = outFit != null && incFit != null
     if (wantsSync) {
       if (outFit == null || incFit == null) {
-        return echoCut(src, plan, outSongEndMs, "no clear beat on the decoded audio (${if (outFit == null) "outgoing" else "next"} song): echo cut")
+        return unsynced(src, plan, kT, outSongEndMs, "no clear beat on the decoded audio (${if (outFit == null) "outgoing" else "next"} song)")
       }
-      val synced = sync(src, plan, kT, tracker, outMono, incMono, outBeats, incBeats, outFit, incFit, outSongEndMs, log)
-      return synced.first ?: echoCut(src, plan, outSongEndMs, "${synced.second}: echo cut")
+      val synced = sync(src, plan, kT, tracker, outMono, incMono, outBeats, incBeats, outFit, incFit, outSongEndMs, log, timeUp)
+      return synced.first ?: unsynced(src, plan, kT, outSongEndMs, synced.second)
     }
     if (loops || (plan.style == AutomixPlanner.Style.SMOOTH && bothBeat)) {
       return echoCut(src, plan, outSongEndMs, if (loops) "a looped transition is not rendered: echo cut" else "two beats not to be laid over each other: echo cut")
@@ -187,6 +204,7 @@ object BlendRenderer {
     incFit: Fit,
     outSongEndMs: Long,
     log: (String) -> Unit,
+    timeUp: () -> Boolean,
   ): Pair<RenderedBlend?, String> {
     val rate = src.rate
     // The next song's beat as the outgoing one's counts it (one may be tracked at half time).
@@ -295,6 +313,9 @@ object BlendRenderer {
     // The best try that passed, kept for when a refinement after it only made things worse.
     var best: Triple<Double, Double, Pair<DoubleArray, String>>? = null
     var bestP95 = Double.MAX_VALUE
+    // The best try close to the target, kept only when time runs out before one passes.
+    var closest: Triple<Double, Double, Pair<DoubleArray, String>>? = null
+    var nearP95 = Double.MAX_VALUE
     for (attempt in 0 until TRIES) {
       if (renderedR != r) {
         tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
@@ -326,11 +347,19 @@ object BlendRenderer {
         bestP95 = p95
         best = Triple(r, delta, residuals to how)
       }
+      if (p95 <= NEAR_P95_MS && max <= NEAR_MAX_MS && p95 < nearP95) {
+        nearP95 = p95
+        closest = Triple(r, delta, residuals to how)
+      }
       if (pass && (abs(mean) < 2.0 && (abs(drift) < MIN_DRIFT_MS || residuals.size < 3) || attempt == TRIES - 1)) {
         accepted = true
         break
       }
       if (attempt == TRIES - 1) break
+      if ((best != null || closest != null) && timeUp()) {
+        log("blend render: the transition is close, no more tries")
+        break
+      }
       // The next song late by [mean] ms: earlier by as much. Later and later through the blend (a
       // drift, read over three segments or more): the outgoing song plays its beats too fast, so it
       // is stretched a little less, and rendered again. An offset alone left the same p95 on every
@@ -350,6 +379,15 @@ object BlendRenderer {
       if (renderedR != r) tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
       accepted = true
       log("blend render: kept the best try that passed, p95 %.1f ms".format(bestP95))
+    }
+    if (!accepted && timeUp()) closest?.let { (bR, bDelta, bRes) ->
+      r = bR
+      delta = bDelta
+      residuals = bRes.first
+      how = bRes.second
+      if (renderedR != r) tl = outgoingTimeline(src, kT, r, lFrames + 3 * rate)
+      accepted = true
+      log("blend render: out of time, kept the closest try, p95 %.1f ms".format(nearP95))
     }
     if (!accepted) {
       return null to "beats still %.1f ms apart (p95) after $TRIES tries".format(percentile(residuals.map { abs(it) }, 0.95))
@@ -552,6 +590,48 @@ object BlendRenderer {
       produced += k
     }
     return tl
+  }
+
+  /**
+   * A transition whose beats could not be locked: a club blend (techno, house: long phrases, a kick
+   * on every beat) becomes a long fade, the next song coming in under the outgoing one and taking its
+   * bass halfway, never both kicks full at once; anything else the echo cut. The quick echo cut on a
+   * techno record, a few beats from the end, was the fallback heard most and sounded worst.
+   */
+  private fun unsynced(src: BlendSources, plan: AutomixPlanner.Plan, kT: Int, outSongEndMs: Long, why: String): RenderedBlend? =
+    if (plan.club) longFade(src, plan, kT, outSongEndMs, "$why: long fade") ?: echoCut(src, plan, outSongEndMs, "$why: echo cut")
+    else echoCut(src, plan, outSongEndMs, "$why: echo cut")
+
+  /**
+   * Both songs at their own tempo from the planned point, over up to [LONG_FADE_MS]: the next one
+   * fades in thin and with no bass, the basses swap at the middle (the outgoing one loses its own a
+   * little before), then the outgoing song thins out and fades away.
+   */
+  private fun longFade(src: BlendSources, plan: AutomixPlanner.Plan, kT: Int, outSongEndMs: Long, why: String): RenderedBlend? {
+    val rate = src.rate
+    val roomMs = outSongEndMs - plan.triggerMs - HANDOVER_SLACK_MS
+    val availMs = (src.outFrames - kT) * 1000L / rate - 1_000L
+    val lenMs = minOf(LONG_FADE_MS, plan.overlapMs, roomMs, availMs)
+    if (lenMs < 6_000L) return null
+    val lFrames = ms(lenMs, rate).toInt()
+    val incOffset = kT - ms(plan.incomingStartMs, rate)
+    if (ms(plan.incomingStartMs, rate) < src.incStartFrame) return null
+    val curves = { p: Float ->
+      AutomixPlanner.Mix(
+        outGain = 1f - smoothstep(ramp(p, 0.45f, 1f)),
+        inGain = smoothstep(ramp(p, 0f, 0.5f)),
+        outBassCut = smoothstep(ramp(p, 0.35f, 0.5f)),
+        outHighPass = 0.5f * smoothstep(ramp(p, 0.5f, 1f)),
+        inBassCut = 1f - smoothstep(ramp(p, 0.5f, 0.56f)),
+        inHighPass = 0.4f * (1f - smoothstep(ramp(p, 0f, 0.5f))),
+      )
+    }
+    val tl = outgoingTimeline(src, kT, 1.0, lFrames + 3 * rate)
+    return mix(
+      src, plan, tl, kT, lFrames, incOffset, curves, 0,
+      synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = (plan.overlapMs * plan.beatFraction).toDouble().coerceIn(250.0, 1_500.0),
+      report = "$why over %.1f s".format(lenMs / 1000.0),
+    )
   }
 
   /**
@@ -796,11 +876,19 @@ object BlendRenderer {
     return Fit(period, rms, keep.size)
   }
 
-  /** A tempo from the median spacing alone (the grid will say whether it holds). */
-  private fun roughFit(beats: DoubleArray): Fit? {
+  /**
+   * A tempo from the median spacing alone (the grid will say whether it holds). Beats missed or
+   * doubled here and there move that median: off [hintMs] (the analysis' beat, or a half or double
+   * of it) by over [HINT_TOLERANCE], the analysis' beat is taken, which the grid then refines.
+   */
+  private fun roughFit(beats: DoubleArray, hintMs: Double? = null): Fit? {
     if (beats.size < 12) return null
     val p = median((1 until beats.size).map { beats[it] - beats[it - 1] })
     if (p < 250.0 || p > 1_500.0) return null
+    if (hintMs != null) {
+      val h = listOf(0.5, 1.0, 2.0).map { hintMs * it }.filter { it in 250.0..1_500.0 }.minByOrNull { abs(p / it - 1) }
+      if (h != null && abs(p / h - 1) > HINT_TOLERANCE) return Fit(h, Double.NaN, beats.size)
+    }
     return Fit(p, Double.NaN, beats.size)
   }
 

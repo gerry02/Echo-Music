@@ -23,6 +23,10 @@ class IncomingDecoder(
 ) : PcmSource {
 
   companion object {
+    /** AudioFormat.ENCODING_PCM_24BIT_PACKED and ENCODING_PCM_32BIT (API 31; their values). */
+    private const val PCM_24BIT_PACKED = 21
+    private const val PCM_32BIT = 22
+
     /**
      * The song from [startMs] for [lengthMs], decoded exactly as the mix decodes it (the same seek,
      * the same timestamps, the first frame the song's sample at [startMs]), stereo interleaved at
@@ -153,8 +157,15 @@ class IncomingDecoder(
           if (!extractor.advance() || stopped) break
         }
       }
-      codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
-      if (Build.VERSION.SDK_INT >= 24) format.setInteger(MediaFormat.KEY_PCM_ENCODING, android.media.AudioFormat.ENCODING_PCM_FLOAT)
+      val mime = format.getString(MediaFormat.KEY_MIME)!!
+      codec = MediaCodec.createDecoderByType(mime)
+      // Float out of a real decoder. Not on a PCM file (a WAV: the "raw" decoder only passes its
+      // samples on): there the key says what the INPUT is, and a 16-bit file declared float was read
+      // as noise. The 17:48 blend into such a download had no beat in it and played the next song
+      // as silence for seconds.
+      if (Build.VERSION.SDK_INT >= 24 && mime != MediaFormat.MIMETYPE_AUDIO_RAW) {
+        format.setInteger(MediaFormat.KEY_PCM_ENCODING, android.media.AudioFormat.ENCODING_PCM_FLOAT)
+      }
       codec.configure(format, null, null, 0)
       codec.start()
 
@@ -164,6 +175,7 @@ class IncomingDecoder(
       var rate = 0
       var channels = 0
       var float = false
+      var encoding = android.media.AudioFormat.ENCODING_PCM_16BIT
       var skipped = false
       val endUs = startUs + maxSeconds * 1_000_000L
       var decodedUs = 0L
@@ -187,10 +199,10 @@ class IncomingDecoder(
           val f = codec.outputFormat
           rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
           channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-          float =
-            Build.VERSION.SDK_INT >= 24 &&
-              f.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
-              f.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT
+          encoding =
+            if (Build.VERSION.SDK_INT >= 24 && f.containsKey(MediaFormat.KEY_PCM_ENCODING)) f.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            else android.media.AudioFormat.ENCODING_PCM_16BIT
+          float = encoding == android.media.AudioFormat.ENCODING_PCM_FLOAT
           resampler = Resampler(rate, outRate, 2)
         }
         if (outIndex < 0) continue
@@ -202,9 +214,31 @@ class IncomingDecoder(
         buf.position(info.offset)
         buf.limit(info.offset + info.size)
         buf.order(ByteOrder.nativeOrder())
-        val frames = info.size / (channels * if (float) 4 else 2)
+        // A WAV passed through as it is can be 8, 24 or 32-bit as well.
+        val bytes =
+          when (encoding) {
+            android.media.AudioFormat.ENCODING_PCM_FLOAT, PCM_32BIT -> 4
+            PCM_24BIT_PACKED -> 3
+            android.media.AudioFormat.ENCODING_PCM_8BIT -> 1
+            else -> 2
+          }
+        val frames = info.size / (channels * bytes)
         val stereo = FloatArray(frames * 2)
-        if (float) {
+        if (!float && bytes != 2) {
+          fun sample(i: Int): Float {
+            val at = info.offset + i * bytes
+            return when (bytes) {
+              1 -> ((buf.get(at).toInt() and 0xff) - 128) / 128f
+              3 -> ((buf.get(at).toInt() and 0xff) or ((buf.get(at + 1).toInt() and 0xff) shl 8) or (buf.get(at + 2).toInt() shl 16)) / 8_388_608f
+              else -> buf.getInt(at) / 2_147_483_648f
+            }
+          }
+          for (i in 0 until frames) {
+            val l = sample(i * channels)
+            stereo[i * 2] = l
+            stereo[i * 2 + 1] = if (channels > 1) sample(i * channels + 1) else l
+          }
+        } else if (float) {
           val fb = buf.asFloatBuffer()
           for (i in 0 until frames) {
             val l = fb.get(i * channels)

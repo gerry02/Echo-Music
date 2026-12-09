@@ -169,6 +169,7 @@ object BeatAnalyzer {
     maxBytes: Long = MAX_FETCH_BYTES,
   ): CachedAnalysis? {
     val tempFile = java.io.File(tempDir, "beat_${mediaId.hashCode()}.tmp")
+    val fetchStart = System.nanoTime()
     try {
       var copied = 0L
       var reachedEnd = false
@@ -218,11 +219,14 @@ object BeatAnalyzer {
       if (copied < 256 * 1024) return null
 
       if (shouldCancel()) return null
+      val fetchS = (System.nanoTime() - fetchStart) / 1e9
       val result =
         analyzeSource(shouldCancel = shouldCancel) { extractor ->
           extractor.setDataSource(tempFile.absolutePath)
         }
-      return CachedAnalysis(result, reachedEnd)
+      // Where the time went, in the log: on the phone a song took 30-120 s against 4 s on the PC.
+      val fetchNote = "fetch %.1f MB in %.1f s".format(copied / 1e6, fetchS)
+      return CachedAnalysis(result?.let { it.copy(phaseNote = listOf(it.phaseNote, fetchNote).filter { n -> n.isNotBlank() }.joinToString("; ")) }, reachedEnd)
     } finally {
       tempFile.delete()
     }
@@ -326,6 +330,7 @@ object BeatAnalyzer {
           headerUs
         }
 
+      val decodeStart = System.nanoTime()
       fun window(startUs: Long, lengthUs: Long): Pair<MonoPcm, Long>? {
         if (shouldCancel()) return null
         return try {
@@ -372,6 +377,7 @@ object BeatAnalyzer {
           }
         } else null
       if (shouldCancel()) return null
+      val beatsStart = System.nanoTime()
 
       val result =
         analyzePcm(
@@ -387,6 +393,10 @@ object BeatAnalyzer {
           ),
           knownBpm,
         ) ?: return null
+      val sectionsStart = System.nanoTime()
+      fun timing(sectionsToo: Boolean) =
+        "windows %.1f s, beats %.1f s".format((beatsStart - decodeStart) / 1e9, (sectionsStart - beatsStart) / 1e9) +
+          if (sectionsToo) ", sections %.1f s".format((System.nanoTime() - sectionsStart) / 1e9) else ""
       // The whole song once more, only its loudness per band: its sections, on the grid just found.
       if (!(wantHead && wantMiddle && wantTail) || tail == null || result.bpm <= 0f) return result
       val sections =
@@ -410,7 +420,7 @@ object BeatAnalyzer {
           }
           .onFailure { Timber.tag(TAG).d("Sections not measured (%s)", it.message) }
           .getOrNull()
-      return result.copy(sections = sections)
+      return result.copy(sections = sections, phaseNote = listOf(result.phaseNote, timing(true)).filter { it.isNotBlank() }.joinToString("; "))
     } catch (e: Exception) {
       Timber.tag(TAG).w(e, "Beat analysis failed")
       return null

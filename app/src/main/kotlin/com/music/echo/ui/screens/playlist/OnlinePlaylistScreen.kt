@@ -885,11 +885,14 @@ private fun OnlinePlaylistHeader(
         if (!playlist.isPodcast) {
           echo.music.iad1tya.ui.component.MixPlayButton {
             if (songs.isNotEmpty()) {
+              // From a song picked at random (the list turned round there, so every song still
+              // plays): started from the first one every time, the mix came out the same.
+              val at = kotlin.random.Random.nextInt(songs.size)
               playerConnection.playQueue(
                 YouTubePlaylistQueue(
                   playlistId = playlist.id,
                   playlistTitle = playlist.title,
-                  initialSongs = songs,
+                  initialSongs = songs.drop(at) + songs.take(at),
                   initialContinuation = continuation,
                 ),
               )

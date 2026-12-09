@@ -5710,6 +5710,15 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
             DefaultAudioSink.Builder(this@MusicService)
               .setEnableFloatOutput(enableFloatOutput)
               .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+              // A deeper output buffer (~0.75-1.2 s instead of ~0.25): the analysis and the render
+              // allocate tens of megabytes, and a garbage collection held the playback thread for
+              // 270 ms, heard as a gap of a fraction of a second several times an evening.
+              .setAudioTrackBufferSizeProvider(
+                androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider.Builder()
+                  .setMinPcmBufferDurationUs(750_000)
+                  .setMaxPcmBufferDurationUs(1_200_000)
+                  .build()
+              )
               .setAudioProcessorChain(
                 DefaultAudioSink.DefaultAudioProcessorChain(
                   arrayOf(
@@ -6586,6 +6595,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     val reused = previous != null && previous.key == renderKey && !previous.job.isCancelled
     if (!reused) previous?.job?.cancel()
     val renderStartedAt = if (reused) previous!!.startedAt else android.os.SystemClock.elapsedRealtime()
+    val finishBy = android.os.SystemClock.elapsedRealtime() + budget - MIX_RENDER_FINISH_MS
     if (reused) automixLog("mix: the render of this transition is already under way, picked up")
     val rendering =
       if (reused) previous!!.job else scope.async(analysisDispatcher) {
@@ -6599,7 +6609,14 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
               for (attempt in 0 until MIX_DECODE_TRIES) {
                 echo.music.iad1tya.playback.mix.IncomingDecoder.stereo(
                   { echo.music.iad1tya.playback.audio.CacheMediaDataSource(cache, id) }, fromMs, lenMs, mixRate, cancelled,
-                )?.let { return it }
+                )?.let { pcm ->
+                  // Noise or silence where the song plays (a file read in the wrong sample format)
+                  // must not become the blend: it played the next song as silence for seconds.
+                  val problem = decodeProblem(pcm)
+                  if (problem == null) return pcm
+                  automixLog("mix: the decode of $id for the render is $problem, not used")
+                  return null
+                }
                 if (!isActive) return null
                 automixLog("mix: decoding $id for the render failed (try ${attempt + 1}), fetching it again")
                 if (id == plan.nextId) withTimeoutOrNull(MIX_PREPARE_TIMEOUT_MS) { prepareNextForMix(id) }
@@ -6616,7 +6633,9 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
               echo.music.iad1tya.playback.mix.BlendRenderer.render(
                 echo.music.iad1tya.playback.mix.BlendSources(outPcm, outFrom * mixRate / 1000, incPcm, incFrom * mixRate / 1000, mixRate),
                 t, echo.music.iad1tya.playback.audio.BeatAnalyzer.tracker, songEndMs,
-              ) { automixLog("mix: $it") }
+                log = { automixLog("mix: $it") },
+                timeUp = { android.os.SystemClock.elapsedRealtime() > finishBy },
+              )
             }
           }
           .onFailure { automixLog("mix: the render failed (${it.javaClass.simpleName}: ${it.message})") }
@@ -6667,6 +6686,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     automixDebugInfo.value =
       automixDebugInfo.value?.copy(status = if (blend.synced) "mix rendered, beats checked" else "mix rendered (no common beat)")
     automixLog("mix armed: ${plan.transition.reason}, at ${plan.triggerTimeMs} ms for ${plan.overlapMs} ms, next from ${plan.incomingStartMs} ms")
+    // Rendered well ahead now: the look-ahead goes on until the blend is near.
+    if (plan.triggerTimeMs - player.currentPosition > MIX_QUIET_LEAD_MS) analysisQueue.suspended = false
     var shown = false
     try {
       // The engine mixes on its own; a few bars in, the player moves to the next song.
@@ -6685,6 +6706,9 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         }
         if (state == echo.music.iad1tya.playback.mix.MixEngine.State.BLENDING) {
           automixDebugInfo.value = automixDebugInfo.value?.copy(status = "mixing (one clock)")
+        }
+        if (!analysisQueue.suspended && plan.triggerTimeMs - player.currentPosition <= MIX_QUIET_LEAD_MS) {
+          analysisQueue.suspended = true
         }
         // Halfway through the blend the screen shows the next song (the player moves later).
         if (!shown && synchronized(engine) { engine.blendProgress } >= MIX_SHOW_NEXT_AT) {
@@ -6815,8 +6839,12 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       // A mix source: the transition runs on the one-clock engine, inside this player's output.
       val mixSink = playerMixSinks[player]
       val mixPlan = planResult.plan
+      // The mix could not run this time: a long fade at its point instead of the quick crossfade at
+      // the very end (on a techno record that came a few beats from the end and sounded awful).
+      var fallbackFade: Pair<Long, Long>? = null
       if (mixPlan != null && automixEnabled && mixSink != null) {
         if (mixSkippedFor == mixPlan.currentId) {
+          fallbackFade = fallbackFadeFor(mixPlan.triggerTimeMs, trackDuration)
           // A plain crossfade is coming: say why, or the log looks like the mix ignored the pair.
           if (mixSkipReported != mixPlan.currentId) {
             mixSkipReported = mixPlan.currentId
@@ -6835,11 +6863,13 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           return@launch
         } else {
           automixLog("mix: this song started before the mix was on, plain crossfade this time")
+          fallbackFade = fallbackFadeFor(mixPlan.triggerTimeMs, trackDuration)
         }
       }
-      if (!crossfadeEnabled) return@launch
+      if (!crossfadeEnabled && fallbackFade == null) return@launch
+      fallbackFade?.let { (at, fade) -> automixLog("mix: a ${fade / 1000} s fade instead, at $at ms") }
       // Two players: a plain fade (the beat mix runs on the engine, above).
-      val triggerTime = baseTriggerTime
+      val triggerTime = fallbackFade?.first ?: baseTriggerTime
       if (triggerTime - player.currentPosition <= 0) return@launch
       // Poll playback position instead of a wall-clock delay: position freezes on
       // pause, so the trigger can't misfire while paused and get lost.
@@ -6860,9 +6890,27 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           player.currentMediaItem?.mediaId == targetMediaId &&
           !sleepTimer.pauseWhenSongEnd
       ) {
+        crossfadeFadeOverrideMs = fallbackFade?.second
         startCrossfade(null)
       }
     }
+  }
+
+  /** The length of the next two-player fade when it is not the user's crossfade (a mix fallback). */
+  private var crossfadeFadeOverrideMs: Long? = null
+
+  /**
+   * Where and how long a mix that could not run fades instead: at its planned point, over up to
+   * [MIX_FALLBACK_FADE_MS], ending a second before the song does; later when the point has passed.
+   */
+  private fun fallbackFadeFor(mixAtMs: Long, durationMs: Long): Pair<Long, Long>? {
+    if (durationMs <= 0) return null
+    val pos = player.currentPosition
+    val fade = minOf(MIX_FALLBACK_FADE_MS, durationMs - 1_000 - pos - 1_000)
+    if (fade < 4_000) return null
+    val latest = durationMs - 1_000 - fade
+    val at = if (mixAtMs in (pos + 1_000)..latest) mixAtMs else latest
+    return if (at < pos + 1_000) null else at to fade
   }
 
   /**
@@ -7326,6 +7374,22 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   }
 
   private var idleAnalysisJob: Job? = null
+
+  /** What is wrong with a decode for a render (not a number, silent), or null when it sounds. */
+  private fun decodeProblem(pcm: FloatArray): String? {
+    var sum = 0.0
+    var n = 0
+    var i = 0
+    while (i < pcm.size) {
+      val v = pcm[i]
+      if (!v.isFinite() || kotlin.math.abs(v) > 8f) return "not audio (values out of range)"
+      sum += v * v
+      n++
+      i += 7
+    }
+    if (n == 0 || kotlin.math.sqrt(sum / n) < 1e-4) return "silent"
+    return null
+  }
 
   /**
    * Nothing playing (paused, stopped): the look-ahead starts no new song, and after a minute the
@@ -7935,8 +7999,10 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       setupLoudnessEnhancer()
     }
 
+    val fadeOverride = crossfadeFadeOverrideMs
+    crossfadeFadeOverrideMs = null
     crossfadeJob = scope.launch {
-      val duration = crossfadeDuration.toLong()
+      val duration = fadeOverride ?: crossfadeDuration.toLong()
       // Fine-grained ramp: aim for ~15ms per volume step so each gain increment is
       // below the threshold of audibility. Coarse steps (the old 100ms) make the fade
       // a stepped "zipper"/click; at 15ms the ramp sounds continuous. Volume writes are
@@ -8049,9 +8115,20 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     /**
    * How long before the blend the preparation starts: fetching the next song's first megabytes and
    * decoding both songs' windows to line the beats up takes seconds (measured ~25 s on the phone).
-   * With 25 s of lead the blend was armed too late and skipped every time.
+   * With 25 s of lead the blend was armed too late and skipped every time. The whole render (both
+   * decodes, Beat This! on both, up to five checked tries) took 20-67 s on the phone, and with 70 s
+   * two blends in an evening were still rendering when they came ("could not be rendered").
    */
-  private const val MIX_DECODE_LEAD_MS = 70_000L
+  private const val MIX_DECODE_LEAD_MS = 150_000L
+  /** The render stops refining this long before the blend and keeps its best try. */
+  private const val MIX_RENDER_FINISH_MS = 6_000L
+  /**
+   * After the render the look-ahead may run again while the blend is further than this: one
+   * analysis takes 30-60 s on the phone, and none may still be running in the blend.
+   */
+  private const val MIX_QUIET_LEAD_MS = 75_000L
+  /** The fade when a mix could not be rendered: long, not the quick crossfade at the very end. */
+  private const val MIX_FALLBACK_FADE_MS = 16_000L
   /** With less than this before the blend, lining the beats up is skipped (it takes seconds). */
   private const val MIX_ALIGN_MIN_LEAD_MS = 3_000L
 

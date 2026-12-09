@@ -96,6 +96,9 @@ class AnalysisQueue(
         withTimeoutOrNull(RECHECK_MS) { wakeUp.receive() }
         continue
       }
+      // The queue sheet shows the bar as soon as the look-ahead starts, not once the first song is
+      // done: that takes a minute on the phone, and Mix looked as if it had not started at all.
+      if (_progress.value.total != upcoming.size) progress()
       val ok = runCatching { analyze(id) }.getOrElse { e ->
         if (e is kotlinx.coroutines.CancellationException) throw e
         false

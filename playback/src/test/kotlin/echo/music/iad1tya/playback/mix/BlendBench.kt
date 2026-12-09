@@ -119,7 +119,7 @@ class BlendBench {
             rate,
           )
         val notes = ArrayList<String>()
-        val r = BlendRenderer.render(src, plan, beatThis, aMs) { notes += it }
+        val r = BlendRenderer.render(src, plan, beatThis, aMs, log = { notes += it })
         if (r == null) {
           failed++
           log("$tag: not rendered (${plan.reason})")

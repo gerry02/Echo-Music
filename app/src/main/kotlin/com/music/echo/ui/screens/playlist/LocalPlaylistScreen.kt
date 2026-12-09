@@ -1241,13 +1241,18 @@ fun LocalPlaylistHeader(
 
     Spacer(modifier = Modifier.height(12.dp))
 
-    // DJ mix for this playlist, remembered.
+    // DJ mix for this playlist, from a song picked at random: started from the first one every
+    // time, the mix came out the same evening after evening.
     echo.music.iad1tya.ui.component.MixPlayButton {
       playerConnection.playQueue(
         ListQueue(
           title = playlist.playlist.name,
           sourceKey = "local-playlist:${playlist.playlist.id}",
-          items = songs.map { it.song.toMediaItem() },
+          // Turned round at that song, so every song still plays once.
+          items = songs.map { it.song.toMediaItem() }.let { all ->
+            val at = if (all.isEmpty()) 0 else kotlin.random.Random.nextInt(all.size)
+            all.drop(at) + all.take(at)
+          },
         ),
       )
     }
