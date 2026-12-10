@@ -1750,21 +1750,11 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
             }
           automixLog("beat tracker: Beat This! loaded")
           runCatching {
-              val silero =
+              BeatAnalyzer.vocals =
                 echo.music.iad1tya.playback.audio.SileroVocalDetector(
                   assets.open("silero/silero_vad.onnx").use { it.readBytes() }
                 )
-              BeatAnalyzer.vocals = silero
               automixLog("voice detector: Silero VAD loaded")
-              // The voice split off (Open-Unmix), for the vocal swaps of the beat-matched blends. Not
-              // the analysis' detector: it hears synth leads as voices, and turned techno into
-              // "sung" songs (7 of 9 blends locked fell to 4 on the bench).
-              runCatching {
-                  val umx = echo.music.iad1tya.playback.audio.UmxVocals(assets.open("vocals_umxhq_int8.onnx").use { it.readBytes() })
-                  echo.music.iad1tya.playback.mix.BlendRenderer.vocalSplit = { umx }
-                  automixLog("voice split: Open-Unmix vocals loaded")
-                }
-                .onFailure { automixLog("voice split: Open-Unmix not loaded (${it.message})") }
             }
             .onFailure { automixLog("voice detector: Silero VAD not loaded (${it.message})") }
         } catch (e: Throwable) {

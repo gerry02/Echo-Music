@@ -380,8 +380,6 @@ class BlendBench {
   private fun analyze(x: FloatArray): BeatAnalyzer.Result? {
     BeatAnalyzer.tracker = beatThis
     BeatAnalyzer.vocals = silero
-    // As the phone has it: the voice split for the vocal swaps (-Pmix.umx=false: none).
-    BlendRenderer.vocalSplit = if (System.getProperty("mix.umx") == "false") ({ null }) else ({ umx })
     val frames = x.size / 2
     fun mono(fromMs: Long, lenMs: Long): Pair<MonoPcm, Long> {
       val start = (fromMs * rate / 1000).toInt().coerceIn(0, frames)
@@ -438,8 +436,6 @@ class BlendBench {
         File(dir, "beat_this_small.onnx").readBytes(),
       )
     }
-    /** As the phone has it: Silero, and the voice split off where Silero hears none. */
-    val umx by lazy { echo.music.iad1tya.playback.audio.UmxVocals(File("../app/src/main/assets/vocals_umxhq_int8.onnx").readBytes()) }
     private val silero by lazy {
       echo.music.iad1tya.playback.audio.SileroVocalDetector(File("src/main/assets/silero/silero_vad.onnx").readBytes())
     }
