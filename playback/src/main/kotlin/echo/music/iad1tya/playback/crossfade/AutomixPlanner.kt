@@ -30,6 +30,8 @@ object AutomixPlanner {
    * refusing them left most of a techno playlist as plain crossfades.
    */
   const val MIN_CONFIDENCE = 0.2f
+  /** Club tempos (house, EDM, techno): a dance track has one and a drop. */
+  private val DANCE_BPM = 115f..140f
   private const val MAX_BLEND_MS = 32_000.0
   /** A long blend (16 bars) when the outgoing song's outro holds one. */
   private const val MAX_LONG_BLEND_MS = 48_000.0
@@ -129,6 +131,14 @@ object AutomixPlanner {
 
     val hasBeat: Boolean
       get() = gridTrusted && bpm > 0f && confidence >= MIN_CONFIDENCE
+
+    /**
+     * A dance track (house, EDM, techno), sung or not: a club tempo and a drop. Two of them are
+     * blended on the beat like a DJ does, voices kept apart by the blend's placement and EQ; the
+     * sung song's echo out is for when no such blend fits ("sulla playlist EDM mai un blend serio").
+     */
+    val dance: Boolean
+      get() = hasBeat && bpm in DANCE_BPM && sections?.any { it.kind == SongStructure.Kind.DROP } == true
 
     /** A downbeat to build the bar grid near the start / the end from. */
     val headBars: Double
@@ -435,19 +445,25 @@ object AutomixPlanner {
     // A sung song whose verses and choruses are known is left between two of them, on the beat,
     // with an echo (what a DJ does with rap): a blend placed by the loudness alone fell in the middle
     // of a verse or a chorus.
-    if (force == null && beatSync && incoming != null && out.hasBeat && incoming.hasBeat && out.parts != null && out.sung) {
-      val ratio = unstretched(foldRatio(out.bpm / incoming.bpm))
+    val echoesOut = force == null && beatSync && incoming != null && out.hasBeat && incoming.hasBeat && out.parts != null && out.sung
+    fun echoPlan(): Plan? {
+      if (!echoesOut) return null
+      val ratio = unstretched(foldRatio(out.bpm / incoming!!.bpm))
       val speed = if (abs(ratio - 1f) <= MAX_TEMPO_CHANGE) ratio else 1f
       // Stretched to the outgoing tempo when the next song has bars before its entry to line up;
       // otherwise (it starts hot) at its own tempo, which an echo does not need.
-      (echoOut(out, incoming, speed, earliest, tailRoomMs) ?: echoOut(out, incoming, 1f, earliest, tailRoomMs))
-        ?.let { return it.copy(reason = "${it.reason}: a sung song left between two of its parts") }
+      return (echoOut(out, incoming, speed, earliest, tailRoomMs) ?: echoOut(out, incoming, 1f, earliest, tailRoomMs))
+        ?.let { it.copy(reason = "${it.reason}: a sung song left between two of its parts") }
     }
+    // Two dance tracks: blended first, sung or not; the echo only if no blend fits.
+    val clubPair = incoming != null && out.dance && incoming.dance
+    if (!clubPair) echoPlan()?.let { return it }
     // Both songs' shapes known: the transition is chosen for the pair among all the styles.
     if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat && (out.sections != null || force != null)) {
       choose(out, incoming, earliest, fadeMs, tailRoomMs, force)?.let { return it }
       if (force != null) return null
     }
+    if (clubPair) echoPlan()?.let { return it }
     if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat) {
       val ratio = unstretched(foldRatio(out.bpm / incoming.bpm))
       // Close tempos: the long blend, the two songs laid over each other.

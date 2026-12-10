@@ -5,6 +5,7 @@ import echo.music.iad1tya.playback.audio.BeatTracker
 import echo.music.iad1tya.playback.audio.MonoPcm
 import echo.music.iad1tya.playback.crossfade.AutomixPlanner
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
@@ -414,7 +415,9 @@ object BlendRenderer {
     grid(tl22, 0.0, kTMs, kTMs + lMs, gIn.period, outBeats.map { kTMs + (it - tMs) / r }.toDoubleArray())?.let {
       val off = it.period / gIn.period - 1
       log("stretched outgoing grid: %.3f ms (wanted %.3f, %.1fx sharp)".format(it.period, gIn.period, it.sharpness))
-      if (abs(off) > MAX_GRID_MISMATCH) {
+      // A grid with no clear kick (under [MIN_SHARPNESS]) is no measure: it read 0.9 % off on a sung
+      // EDM track the beat tracker had at a steady 121 bpm. The checked tries below decide then.
+      if (abs(off) > MAX_GRID_MISMATCH && it.sharpness >= MIN_SHARPNESS) {
         return null to "the stretched song beats %.2f %% off the next one's grid".format(off * 100)
       }
     }
@@ -1296,11 +1299,14 @@ object BlendRenderer {
   private fun roughFit(beats: DoubleArray, hintMs: Double? = null): Fit? {
     if (beats.size < 12) return null
     val p = median((1 until beats.size).map { beats[it] - beats[it - 1] })
-    if (p < 250.0 || p > 1_500.0) return null
-    if (hintMs != null) {
-      val h = listOf(0.5, 1.0, 2.0).map { hintMs * it }.filter { it in 250.0..1_500.0 }.minByOrNull { abs(p / it - 1) }
-      if (h != null) return Fit(h, Double.NaN, beats.size)
+    if (hintMs != null && p in 100.0..3_000.0) {
+      // A piano or hi-hat intro tracked in eighths (a median of 234 ms on a 128 bpm song) was "no
+      // clear beat" and the club blend a plain fade: the analysis' beat, the grid checks it.
+      val h = listOf(0.5, 1.0, 2.0).map { hintMs * it }.filter { it in 250.0..1_500.0 }.minByOrNull { abs(ln(p / it)) }
+      if (h != null && abs(ln(p / h)) < ln(1.6)) return Fit(h, Double.NaN, beats.size)
+      if (h != null && abs(ln(2 * p / h)) < 0.1) return Fit(h, Double.NaN, beats.size)
     }
+    if (p < 250.0 || p > 1_500.0) return null
     return Fit(p, Double.NaN, beats.size)
   }
 
