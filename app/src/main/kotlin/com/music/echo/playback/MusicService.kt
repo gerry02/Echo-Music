@@ -3649,7 +3649,15 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     startRadioSeamlessly(jumpToFirst = true)
   }
 
+  /**
+   * While a rendered mix plays, the output keeps the outgoing song's normalization (the render has
+   * the next song at its own level against it) until the player's own audio is heard: changed at
+   * the player's switch, a second of output earlier, it was a jump in volume at every mix's end.
+   */
+  @Volatile private var mixHoldsNormalization = false
+
   private fun setupLoudnessEnhancer() {
+    if (mixHoldsNormalization) return
     val audioSessionId = player.audioSessionId
 
     if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) {
@@ -6507,7 +6515,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         delay(250)
       }
     } finally {
-      mixWaitingUnanalyzed = false
+      // Kept while the render is made and armed too: on a new playlist the first blends come within
+      // the decode lead, and an analysis landing then must still be able to plan them again.
     }
     // From here the audio path has the phone to itself until the blend is over: the analysis (a
     // neural beat tracker, megabytes of decodes) starves it, and an underrun is heard as a glitch in
@@ -6634,8 +6643,13 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
               automixLog("mix: ${if (outPcm == null) "the outgoing" else "the next"} song could not be decoded for the render")
               null
             } else {
+              // The next song at its own normalization against the outgoing one's (which the output
+              // keeps until the player's audio of the next song is heard, see runMix).
+              val levelDb = (loudnessGainMb(plan.nextId) - loudnessGainMb(plan.currentId)) / 100f
+              val incLevel = Math.pow(10.0, levelDb / 20.0).toFloat().coerceIn(0.25f, 2f)
+              automixLog("mix: the next song at %+.1f dB against the outgoing one (normalization)".format(levelDb))
               echo.music.iad1tya.playback.mix.BlendRenderer.render(
-                echo.music.iad1tya.playback.mix.BlendSources(outPcm, outFrom * mixRate / 1000, incPcm, incFrom * mixRate / 1000, mixRate),
+                echo.music.iad1tya.playback.mix.BlendSources(outPcm, outFrom * mixRate / 1000, incPcm, incFrom * mixRate / 1000, mixRate, incLevel),
                 t, echo.music.iad1tya.playback.audio.BeatAnalyzer.tracker, songEndMs,
                 log = { automixLog("mix: $it") },
                 timeUp = { android.os.SystemClock.elapsedRealtime() > finishBy },
@@ -6680,6 +6694,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     }
     mixDecoder?.stop()
     mixDecoder = null
+    sink.clearJoin()
+    mixHoldsNormalization = true
     synchronized(engine) {
       engine.armRendered(plan.currentId, plan.nextId, t, blend)
       engine.setLevels(1f, 1f)
@@ -6751,6 +6767,10 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       // The rest of the blend runs in the output; wait for it, for the log and the tempo.
       val until = android.os.SystemClock.elapsedRealtime() + plan.overlapMs + 10_000
       while (android.os.SystemClock.elapsedRealtime() < until) {
+        if (mixHoldsNormalization && sink.joinHeard()) {
+          mixHoldsNormalization = false
+          setupLoudnessEnhancer()
+        }
         val state = synchronized(engine) { engine.state }
         if (state == echo.music.iad1tya.playback.mix.MixEngine.State.DONE) {
           // What was heard, not what was planned: how long both songs actually sounded together.
@@ -6781,6 +6801,17 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       clearMixedNext()
       activeAutomixPlan = null
       isAutomixing.value = false
+      if (mixHoldsNormalization) {
+        // The engine is done when the player's audio is written, a second before it is heard.
+        scope.launch {
+          val until = android.os.SystemClock.elapsedRealtime() + 3_000
+          while (!sink.joinHeard() && android.os.SystemClock.elapsedRealtime() < until) delay(10)
+          if (mixHoldsNormalization) {
+            mixHoldsNormalization = false
+            setupLoudnessEnhancer()
+          }
+        }
+      }
       // How far apart the beats really were in the blend just mixed: the one measure of the result.
       val check = runCatching { synchronized(engine) { engine.takeBlendCheck() } }.getOrNull()
       if (check != null) {
@@ -6795,6 +6826,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       }
     }
     } finally {
+      mixWaitingUnanalyzed = false
       // Whatever happened (an early return, an abort), the analysis starts again.
       analysisQueue.suspended = false
     }
@@ -7670,8 +7702,18 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         mediaId == currentId || mediaId == nextId -> {
           // A blend still waiting on a plan made without this analysis: planned again now, or the
           // whole transition stays the short fade it had before the analysis landed.
-          if (mixJob?.isActive == true && mixWaitingUnanalyzed && activeAutomixPlan == null) {
-            automixLog("mix: $mediaId was just analyzed, planning the transition again")
+          // Or one already rendered as the plain fade, while its blend is still far enough to render
+          // it again: on a new playlist the first songs were never mixed, their analysis landing a
+          // minute after the fade was rendered.
+          val armed = activeAutomixPlan
+          val sink = playerMixSinks[player]
+          val replanArmed =
+            armed != null && sink != null &&
+              synchronized(sink.engine) { sink.engine.state == echo.music.iad1tya.playback.mix.MixEngine.State.WAITING } &&
+              armed.triggerTimeMs - player.currentPosition > MIX_REPLAN_ARMED_MS
+          if (mixJob?.isActive == true && mixWaitingUnanalyzed && (armed == null || replanArmed)) {
+            automixLog("mix: $mediaId was just analyzed, planning the transition again" + if (armed != null) " (the fade rendered is dropped)" else "")
+            if (armed != null) synchronized(sink!!.engine) { sink.engine.reset() }
             mixJob?.cancel()
             mixJob = null
           }
@@ -8152,6 +8194,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     private const val ANALYSIS_RESOLVE_TIMEOUT_MS = 20_000L
     /** The head of the next song fetched for a blend the prefetcher had not reached yet. */
     private const val MIX_PREFETCH_BYTES = 6L * 1024 * 1024
+    /** An armed render is planned again on a new analysis only this far from its blend (a render takes ~20 s). */
+    private const val MIX_REPLAN_ARMED_MS = 45_000L
     /** The outgoing song fetched for its render: its blend is near its end, past what the player buffered. */
     private const val MIX_OUTGOING_FETCH_BYTES = 24L * 1024 * 1024
     /** How long a blend waits for those bytes before falling back to a plain transition. */

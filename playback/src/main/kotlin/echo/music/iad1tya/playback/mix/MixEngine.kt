@@ -337,6 +337,10 @@ class MixEngine(val rate: Int, val channels: Int = 2) {
   /** The transition rendered ahead, when it is played from a render (see [armRendered]). */
   private var rendered: RenderedMix? = null
 
+  /** A render was limited ahead of time ([BlendRenderer.limit]): the output's soft clip stays off. */
+  val limitedAhead: Boolean
+    get() = rendered != null
+
   /**
    * Arms a transition rendered ahead ([BlendRenderer]): the output is the render from the sample
    * the player's outgoing song is matched to it, the audio thread only copies, and the player is

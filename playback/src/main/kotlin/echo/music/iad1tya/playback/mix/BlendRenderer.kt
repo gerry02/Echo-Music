@@ -20,6 +20,12 @@ class BlendSources(
   val inc: FloatArray,
   val incStartFrame: Long,
   val rate: Int,
+  /**
+   * The next song's level against the outgoing one's (linear): their normalization gains differ,
+   * and the output's normalization is the outgoing song's until the player's own audio of the next
+   * one takes over. Without it the next song was heard at the outgoing one's gain, then jumped.
+   */
+  val incLevel: Float = 1f,
 ) {
   val outFrames: Int
     get() = out.size / 2
@@ -102,6 +108,8 @@ object BlendRenderer {
   /** How much of the next song is decoded before its planned start (the placement moves it). */
   const val INCOMING_LEAD_MS = 1_000L
   private const val ONSET_LAG_MS = 120L
+  /** Under the output's soft clip (its knee at 0.85): the blend never reaches it. */
+  private const val LIMIT_CEILING = 0.84f
   private const val END_LAG_MS = 150L
   private const val EXIT_PRE_EXTRA_MS = 14_000L
   private const val EXIT_POST_EXTRA_MS = 22_000L
@@ -942,6 +950,9 @@ object BlendRenderer {
       fxed.copy(
         outGain = fxed.outGain * wash,
         outMidCut = maxOf(fxed.outMidCut, 0.85f * smoothstep(ramp(p, dryFrom, dryFrom + 0.3f * one))),
+        // Its highs too: with its mids gone, what was left of its voice was the sibilance, heard
+        // as a scratchy, metallic voice under the next song.
+        outHighCut = maxOf(fxed.outHighCut, 0.8f * smoothstep(ramp(p, dryFrom, dryFrom + 0.3f * one))),
       )
     }
     val tl = outgoingTimeline(src, start, 1.0, lFrames + 3 * rate)
@@ -957,6 +968,44 @@ object BlendRenderer {
       src, plan, tl, start, lFrames, incOffset, curves, echoFrames,
       synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = beatMs, report = "$why, ${fx.name.lowercase().replace('_', ' ')}, $lead beats of build$voiceNote",
     )
+  }
+
+  /**
+   * Two songs summed pass full scale, and the output's own limiter is a soft clip sample by sample
+   * (a waveshaper: "suoni saturati, qualita brutta" in loud blends). Here, ahead of time, the blend
+   * [from, to) is brought under [LIMIT_CEILING] by its gain instead: lowered over 5 ms before each
+   * peak, released over 150 ms (into the frames after the blend too), the waveform untouched.
+   */
+  internal fun limit(pcm: FloatArray, from: Int, to: Int, rate: Int) {
+    val frames = pcm.size / 2
+    val end = minOf(to, frames)
+    if (end <= from) return
+    val att = (rate * 0.005).toInt().coerceAtLeast(1)
+    val rel = 1f / (rate * 0.15f)
+    val stop = minOf(frames, end + (rate * 0.3).toInt())
+    val need = FloatArray(stop - from) { i ->
+      val k = from + i
+      if (k >= end) 1f
+      else {
+        val peak = maxOf(abs(pcm[k * 2]), abs(pcm[k * 2 + 1]))
+        if (peak > LIMIT_CEILING) LIMIT_CEILING / peak else 1f
+      }
+    }
+    if (need.all { it >= 1f }) return
+    // Backwards: the gain is down before each peak, on a straight ramp of [att] frames.
+    var next = 1f
+    for (i in need.indices.reversed()) {
+      next = minOf(need[i], next + 1f / att)
+      need[i] = next
+    }
+    // Forwards: released slowly after it.
+    var cur = 1f
+    for (i in need.indices) {
+      cur = minOf(need[i], cur + rel)
+      val k = from + i
+      pcm[k * 2] *= cur
+      pcm[k * 2 + 1] *= cur
+    }
   }
 
   /** The voice ranges (song ms, 200 ms or longer) of a decoded piece. */
@@ -1148,8 +1197,8 @@ object BlendRenderer {
         }
         val f = idx - incOffset - src.incStartFrame
         if (f >= 0 && f < src.incFrames) {
-          bIn[i * 2] = src.inc[(f * 2).toInt()]
-          bIn[i * 2 + 1] = src.inc[(f * 2 + 1).toInt()]
+          bIn[i * 2] = src.inc[(f * 2).toInt()] * src.incLevel
+          bIn[i * 2 + 1] = src.inc[(f * 2 + 1).toInt()] * src.incLevel
         } else {
           bIn[i * 2] = 0f
           bIn[i * 2 + 1] = 0f
@@ -1159,6 +1208,8 @@ object BlendRenderer {
       stripB.processAdd(bIn, 0, pcm, k * 2, n)
       k += n
     }
+    // A next song raised (quieter than the outgoing one) may pass full scale alone: all of it then.
+    limit(pcm, kT, if (src.incLevel > 1f) total else kT + lFrames, rate)
     // The next song unmixed from a little before the blend's end: the player is matched against it.
     val tailFrom = maxOf(src.incStartFrame, kT + lFrames - 2L * rate - incOffset)
     val tailOff = (tailFrom - src.incStartFrame).toInt()

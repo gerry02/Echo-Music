@@ -239,7 +239,11 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
             // Ours then the player's, from the next song's sample [nextSongUs] on, continuously.
             if (state == MixEngine.State.SWITCHING) playerUs = nextSongUs?.let { it + streamOffsetUs }
             val out = engine.processIncoming(resampled, n, songFrame)
-            if (engine.state == MixEngine.State.DONE) onEvent?.invoke("handover: ${engine.note}")
+            if (engine.state == MixEngine.State.DONE) {
+              onEvent?.invoke("handover: ${engine.note}")
+              // From this buffer on the output is the player's own audio.
+              if (joinOutputUs == null) joinOutputUs = outputUs
+            }
             out
           }
           else -> {
@@ -254,7 +258,7 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
           }
         }
       }
-    limiting = synchronized(engine) { engine.state in MIXED_STATES }
+    limiting = synchronized(engine) { engine.state in MIXED_STATES && !engine.limitedAhead }
     if (mixed.isEmpty()) return true
     writeOut(mixed, playerUs, nextSongUs, limiting)
     pendingOut?.let {
@@ -323,6 +327,25 @@ class MixAudioSink(private val delegate: AudioSink, val engine: MixEngine) : For
    * Where the next song is heard now (us of it), while the engine plays it during a mix, for the
    * screen to show it before the player moves to it. Null when not known.
    */
+  /** Where (output us) the player's own audio took over from the render; null before. */
+  @Volatile private var joinOutputUs: Long? = null
+
+  /** Arms [joinHeard] for the next hand-over. */
+  fun clearJoin() {
+    joinOutputUs = null
+  }
+
+  /**
+   * Whether the player's own audio, after a render, is what is heard now: the normalization of the
+   * next song applies from there (the render had it already), not from the player's switch, which
+   * is a second of output earlier.
+   */
+  fun joinHeard(): Boolean {
+    val j = joinOutputUs ?: return false
+    val out = super.getCurrentPositionUs(false)
+    return out != AudioSink.CURRENT_POSITION_NOT_SET && out >= j
+  }
+
   fun heardNextSongUs(): Long? {
     if (!isMixFormat) return null
     val out = super.getCurrentPositionUs(false)
