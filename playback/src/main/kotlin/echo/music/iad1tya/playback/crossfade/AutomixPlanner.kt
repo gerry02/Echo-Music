@@ -220,6 +220,8 @@ object AutomixPlanner {
     val restoreMs: Long = 0L,
     /** The next song's beat (ms, at its own tempo), where known: an exit's renderer moves its entry by its bars. */
     val incomingBeatMs: Double = 0.0,
+    /** An echo out between tempos too far apart to sound together (see [echoOut]). */
+    val apartTempos: Boolean = false,
     /** Blend progress (0..1) where the basslines swap, on a bar. */
     val bassSwapAt: Float = 0.5f,
     /** One beat as a fraction of the blend: how fast the bass swap goes. */
@@ -844,6 +846,11 @@ object AutomixPlanner {
       val fall = outEnergy - inEnergy
       if (fall > 25) score -= 0.5f else if (abs(fall) <= 10) score += 0.25f
     }
+    // The style carries on (auto-DJ systems weigh it most: djMixer's style 0.5 against key 0.3 and
+    // tempo 0.2): a club track into a club track, not into a slow sung one in the middle of a set.
+    if (out.sections != null && candidate.sections != null) {
+      score += if (out.dance == candidate.dance) 0.5f else -0.5f
+    }
     // Two voices at once is the clash listeners hear first: a verse running to the outgoing song's
     // end into a song that sings from its first seconds.
     val outSingsToTheEnd = out.lastVocalMs?.let { it >= out.durationMs - 15_000 } == true
@@ -1087,7 +1094,9 @@ object AutomixPlanner {
         out,
         earliest + (leadBeats * period).toLong(),
         roomAfter(speed, tailRoomMs) + (echoBeats - leadBeats) * period,
-        chorusBack = sung,
+        // A dance track is not left halfway: its second-to-last chorus was Keloke's 80th second of
+        // 182, half the song gone ("fa schifo").
+        chorusBack = sung && !out.dance,
       ) ?: return null
     // A song that starts hot has no bars before its entry: at tempos apart (nothing to line up)
     // it just starts at its beginning.
@@ -1101,6 +1110,8 @@ object AutomixPlanner {
       incomingSpeed = speed,
       restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * period).roundToLong(),
       incomingBeatMs = incoming.periodMs,
+      // A four-on-the-floor kick against another tempo is a train wreck: the two never overlap.
+      apartTempos = (out.dance || incoming.dance) && speed == 1f && abs(incoming.periodMs / period - 1) > 0.06,
       bassSwapAt = leadBeats.toFloat() / echoBeats,
       beatFraction = 1f / echoBeats,
       filters = true,

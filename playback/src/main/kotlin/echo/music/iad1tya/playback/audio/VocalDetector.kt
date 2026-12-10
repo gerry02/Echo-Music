@@ -84,3 +84,4 @@ class SileroVocalDetector(model: ByteArray) : VocalDetector, Closeable {
     private const val CONTEXT = 64
   }
 }
+

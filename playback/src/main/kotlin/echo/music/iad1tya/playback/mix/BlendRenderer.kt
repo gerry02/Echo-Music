@@ -73,6 +73,11 @@ class RenderedBlend(
 
   /** The next song's frame (as decoded) at buffer frame [index]. */
   fun incomingFrameAt(index: Int): Long = index - incIndexOffset
+
+  fun withNote(note: String) = RenderedBlend(
+    pcm, rate, outStartFrame, rawFrames, triggerIndex, blendEndIndex, incIndexOffset, incTail, incTailStartFrame,
+    synced, stretch, residualsMs, bothAudibleFrames, checkOut, checkIn, beatMs, report + note,
+  )
 }
 
 /**
@@ -109,6 +114,8 @@ object BlendRenderer {
   /** How much of the next song is decoded before its planned start (the placement moves it). */
   const val INCOMING_LEAD_MS = 1_000L
   private const val ONSET_LAG_MS = 120L
+  /** Beats further apart than this (6 %) never sound together in an echo cut. */
+  private const val FAR_TEMPO = 0.06
   /** Under the output's soft clip (its knee at 0.85): the blend never reaches it. */
   private const val LIMIT_CEILING = 0.84f
   private const val END_LAG_MS = 150L
@@ -118,6 +125,9 @@ object BlendRenderer {
   private const val ENTRY_SEARCH_MS = 24_000L
   /** The voice detector for exits (the phone's Silero); null leaves the plan's points as they are. */
   @Volatile var voices: (() -> echo.music.iad1tya.playback.audio.VocalDetector?) = { BeatAnalyzer.vocals }
+
+  /** The voice split off (Open-Unmix), for the vocal swaps of the beat-matched blends; null: none. */
+  @Volatile var vocalSplit: () -> echo.music.iad1tya.playback.audio.UmxVocals? = { null }
   const val MAX_STRETCH = 0.06
   const val TARGET_P95_MS = 14.0
   /** Bench only (-Pmix.force=true): keep the closest try whatever it measures, to hear it. */
@@ -177,6 +187,73 @@ object BlendRenderer {
      * ("could not be rendered (36296 ms)") with a try under 15 ms already made.
      */
     timeUp: () -> Boolean = { false },
+  ): RenderedBlend? {
+    val first = renderOnce(src, plan, tracker, outSongEndMs, log, timeUp) ?: return null
+    // Listened to before it is played (as musicmix-dj's QA does): a blend louder than either song,
+    // or a hole in it, is replaced by the transition that needs no common beat.
+    val fault = fault(first) ?: return first
+    log("check of the render: $fault")
+    val kT = (ms(plan.triggerMs, src.rate) - src.outStartFrame).toInt()
+    val second = if (first.synced) unsynced(src, plan, kT, outSongEndMs, "the render failed its check ($fault)") else null
+    if (second != null && fault(second) == null) return second
+    return first.withNote("; check: $fault")
+  }
+
+  /**
+   * What is wrong with a rendered blend, by its loudness (400 ms windows) against the two songs
+   * alone (the outgoing song before it, the next song after it): over 4 dB louder than the louder
+   * one for a second (two songs summed at full level), or 15 dB under the quieter one for 1.5 s (a
+   * hole). Null when it passes.
+   */
+  internal fun fault(r: RenderedBlend): String? {
+    val rate = r.rate
+    val win = (rate * 0.4).toInt()
+    fun db(from: Int): Double {
+      var e = 0.0
+      val to = minOf(r.frames, from + win)
+      if (to <= from) return -120.0
+      for (k in from until to) {
+        val l = r.pcm[k * 2]
+        val rr = r.pcm[k * 2 + 1]
+        e += (l * l + rr * rr) / 2.0
+      }
+      return 10 * kotlin.math.log10(e / (to - from) + 1e-12)
+    }
+    fun median(from: Int, to: Int): Double? {
+      val v = (maxOf(0, from) until minOf(r.frames, to) - win step win).map { db(it) }.filter { it > -70 }.sorted()
+      return if (v.size < 3) null else v[v.size / 2]
+    }
+    val outRef = median(r.triggerIndex - 8 * rate, r.triggerIndex) ?: return null
+    val inRef = median(r.blendEndIndex, r.blendEndIndex + 8 * rate) ?: return null
+    val hi = maxOf(outRef, inRef) + 4
+    val lo = minOf(outRef, inRef) - 15
+    var loud = 0
+    var hole = 0
+    var maxLoud = 0
+    var maxHole = 0
+    var k = r.triggerIndex
+    while (k + win <= r.blendEndIndex) {
+      val d = db(k)
+      loud = if (d > hi) loud + 1 else 0
+      hole = if (d < lo) hole + 1 else 0
+      maxLoud = maxOf(maxLoud, loud)
+      maxHole = maxOf(maxHole, hole)
+      k += win
+    }
+    return when {
+      maxLoud * 0.4 >= 1.0 -> "%.1f s louder than both songs (%.1f / %.1f dB)".format(maxLoud * 0.4, outRef, inRef)
+      maxHole * 0.4 >= 1.5 -> "a hole of %.1f s in the blend (%.1f / %.1f dB)".format(maxHole * 0.4, outRef, inRef)
+      else -> null
+    }
+  }
+
+  private fun renderOnce(
+    src: BlendSources,
+    plan: AutomixPlanner.Plan,
+    tracker: BeatTracker?,
+    outSongEndMs: Long,
+    log: (String) -> Unit,
+    timeUp: () -> Boolean,
   ): RenderedBlend? {
     val rate = src.rate
     if (src.outFrames < rate * 2 || src.incFrames < rate * 2) return null
@@ -536,7 +613,7 @@ object BlendRenderer {
         residuals.size, percentile(sorted, 0.5), percentile(sorted, 0.95), sorted.maxOrNull() ?: 0.0,
       ) + "; fx ${plan.fx.name.lowercase()}"
     val rideNote = if (rampIn > 0) "; tempo ridden over the %d beats before".format(RAMP_BEATS) else ""
-    return mix(src, plan, tl, kT, lFrames, incOffset, curves, echoFrames, synced = true, stretch = r, residuals = residuals, beatMs = pIn, report = report + rideNote, rawEnd = kT - rampOut, outStart = src.outStartFrame + rampShift) to report + rideNote
+    return mix(src, plan, tl, kT, lFrames, incOffset, curves, echoFrames, synced = true, stretch = r, residuals = residuals, beatMs = pIn, report = report + rideNote, rawEnd = kT - rampOut, outStart = src.outStartFrame + rampShift, vocalSwap = plan.style == AutomixPlanner.Style.BEAT_MATCH && !timeUp(), log = log) to report + rideNote
   }
 
   /**
@@ -892,6 +969,12 @@ object BlendRenderer {
     if (ms(landInMs.roundToLong(), rate) < src.incStartFrame) return null
     val one = 1f / (lead + beatsAfter)
     val land = lead * one
+    // Tempos far apart (126 into 87 bpm): the two rhythms never sound together, or it is a train
+    // wreck ("la transizione fa schifo"). No teaser of the next song under the build, no outgoing
+    // beat left under it after the landing; the echo repeats on the next song's beat, as a DJ's
+    // echo locked to the incoming deck, so its tail falls in time with what follows.
+    val inBeatMs = plan.incomingBeatMs.takeIf { it > 0 } ?: beatMs
+    val farTempos = plan.apartTempos && abs(inBeatMs / beatMs - 1) > FAR_TEMPO
     // Where the next song is whole: on the landing, or before it for a first word on a pickup; the
     // outgoing song's dry sound is gone by then (its echo rings on).
     val inOpen = land - maxOf(0.1f * one, (openMs / beatMs).toFloat() * one)
@@ -914,7 +997,8 @@ object BlendRenderer {
         outGain = 1f - (if (hasWord) 0.35f else 1f) * smoothstep(ramp(p, land - 0.5f * one, land + one)),
         // The next song under the outgoing one's last bar already, thin (high-passed, its voice held
         // back): a little of a blend even with the effect ("un minimo di blend").
-        inGain = 0.4f * smoothstep(ramp(p, inOpen - 4 * one, inOpen)) + 0.6f * smoothstep(ramp(p, inOpen, inOpen + 0.08f * one)),
+        inGain = (if (farTempos) 0f else 0.4f * smoothstep(ramp(p, inOpen - 4 * one, inOpen))) +
+          (if (farTempos) 1f else 0.6f) * smoothstep(ramp(p, inOpen, inOpen + 0.08f * one)),
         outEcho = if (p >= land - one && p <= maxOf(land, wordEnd)) 0.8f else 0f,
         outBassCut = smoothstep(ramp(p, land - 4 * one, land - one)),
         outHighPass = 0.3f * smoothstep(ramp(p, 0f, land - one)) + 0.3f * smoothstep(ramp(p, land - one, land)),
@@ -949,7 +1033,8 @@ object BlendRenderer {
       // Then not gone at once: its beat stays under the next song for two beats more, dulled, its
       // voice (the mids) out, fading away.
       val dryFrom = if (hasWord) wordEnd else if (early) inOpen - 0.35f * one else land - 0.15f * one
-      val wash = (1f - 0.65f * smoothstep(ramp(p, dryFrom, dryFrom + 0.4f * one))) * (1f - smoothstep(ramp(p, dryFrom + 0.4f * one, dryFrom + 2.4f * one)))
+      val washBeats = if (farTempos) 0.6f else 2.4f
+      val wash = (1f - 0.65f * smoothstep(ramp(p, dryFrom, dryFrom + 0.4f * one))) * (1f - smoothstep(ramp(p, dryFrom + 0.4f * one, dryFrom + washBeats * one)))
       fxed.copy(
         outGain = fxed.outGain * wash,
         outMidCut = maxOf(fxed.outMidCut, 0.85f * smoothstep(ramp(p, dryFrom, dryFrom + 0.3f * one))),
@@ -960,12 +1045,15 @@ object BlendRenderer {
     }
     val tl = outgoingTimeline(src, start, 1.0, lFrames + 3 * rate)
     if (fx == AutomixPlanner.Fx.ROLL) roll(tl, e, b)
+    // Half a beat: the next song's when the tempos are far apart (see farTempos).
+    val half = if (farTempos) (inBeatMs / 2 * rate / 1000).roundToInt() else b / 2
     val echoFrames = when (fx) {
-      AutomixPlanner.Fx.ECHO -> b / 2
+      AutomixPlanner.Fx.ECHO -> half
       AutomixPlanner.Fx.ROLL -> b / 4
-      AutomixPlanner.Fx.FILTER -> if (hasWord) b / 2 else 0
+      AutomixPlanner.Fx.FILTER -> if (hasWord) half else 0
       else -> 0
     }
+    if (farTempos) voiceNote += "; tempos far apart: no overlap, echo on the next song's beat"
     if (hasWord) voiceNote += "; last word ends %+.0f ms from the one".format(lastWordEnd!! - landOutMs)
     return mix(
       src, plan, tl, start, lFrames, incOffset, curves, echoFrames,
@@ -1146,12 +1234,18 @@ object BlendRenderer {
     rawEnd: Int = kT,
     /** The outgoing song's frame at buffer frame 0 (moved by the ride's length). */
     outStart: Long = src.outStartFrame,
+    /** A beat-matched blend: the voices swapped on their stems (see [VocalSwap]). */
+    vocalSwap: Boolean = false,
+    log: (String) -> Unit = {},
   ): RenderedBlend? {
     val rate = src.rate
     // The next song as far as it was decoded, at most the tail after the blend.
     val incLast = src.incStartFrame + src.incFrames + incOffset
     val total = minOf((kT + lFrames + ms(TAIL_MS, rate)).toLong(), incLast).toInt()
     if (total <= kT + lFrames) return null
+    val swap = if (vocalSwap) vocalSwap(src, tl, kT, lFrames, incOffset, beatMs, log) else null
+    var swapNote = ""
+    swap?.let { swapNote = "; " + it.note }
     val pcm = FloatArray(total * 2)
     System.arraycopy(tl, 0, pcm, 0, minOf(kT, tl.size / 2) * 2)
     val stripA = ChannelStrip(rate, 2)
@@ -1159,6 +1253,7 @@ object BlendRenderer {
     if (echoFrames > 0) stripA.setEchoDelay(echoFrames, 0.55f)
     val a = FloatArray(BLOCK * 2)
     val bIn = FloatArray(BLOCK * 2)
+    val dry = FloatArray(BLOCK * 2)
     var both = 0L
     var tapePos = -1.0
     val tlFrames = tl.size / 2
@@ -1183,6 +1278,7 @@ object BlendRenderer {
       if (mix.outGain > AUDIBLE && mix.inGain > AUDIBLE && p < 1f) both += n
       for (i in 0 until n) {
         val idx = k + i
+        val j = idx - kT
         if (mix.outTapeRate < 1f || tapePos >= 0) {
           // A tape stop: the outgoing song read back slower and slower from where it began.
           if (tapePos < 0) tapePos = idx.toDouble()
@@ -1197,6 +1293,12 @@ object BlendRenderer {
         } else {
           a[i * 2] = if (idx < tlFrames) tl[idx * 2] else 0f
           a[i * 2 + 1] = if (idx < tlFrames) tl[idx * 2 + 1] else 0f
+          // The outgoing voice taken out as the next one starts singing.
+          if (swap != null && j in 0 until swap.frames) {
+            val cut = 1f - swap.outVoice[j]
+            a[i * 2] -= cut * swap.outVocals[j * 2]
+            a[i * 2 + 1] -= cut * swap.outVocals[j * 2 + 1]
+          }
         }
         val f = idx - incOffset - src.incStartFrame
         if (f >= 0 && f < src.incFrames) {
@@ -1206,9 +1308,25 @@ object BlendRenderer {
           bIn[i * 2] = 0f
           bIn[i * 2 + 1] = 0f
         }
+        dry[i * 2] = 0f
+        dry[i * 2 + 1] = 0f
+        // The next song's voice whole over the outgoing beat (an a cappella on the other's
+        // instrumental), out of its own still filtered, quiet channel.
+        if (swap != null && j in 0 until swap.frames) {
+          val lift = swap.inLift[j]
+          if (lift > 0f) {
+            val vl = swap.incVocals[j * 2] * src.incLevel
+            val vr = swap.incVocals[j * 2 + 1] * src.incLevel
+            bIn[i * 2] -= lift * vl
+            bIn[i * 2 + 1] -= lift * vr
+            dry[i * 2] = lift * vl
+            dry[i * 2 + 1] = lift * vr
+          }
+        }
       }
       stripA.processAdd(a, 0, pcm, k * 2, n)
       stripB.processAdd(bIn, 0, pcm, k * 2, n)
+      if (swap != null) for (i in 0 until n * 2) pcm[k * 2 + i] += dry[i]
       k += n
     }
     // A next song raised (quieter than the outgoing one) may pass full scale alone: all of it then.
@@ -1251,8 +1369,73 @@ object BlendRenderer {
       checkOut = if (step >= 1) MonoPcm(checkOut, CHECK_RATE) else null,
       checkIn = if (step >= 1) MonoPcm(checkIn, CHECK_RATE) else null,
       beatMs = beatMs,
-      report = report + " (style ${plan.style}${if (plan.flavour != AutomixPlanner.Flavour.NONE) " ${plan.flavour}" else ""})",
+      report = report + swapNote + " (style ${plan.style}${if (plan.flavour != AutomixPlanner.Flavour.NONE) " ${plan.flavour}" else ""})",
     )
+  }
+
+  /** The voices of a blend on their stems: frame by frame from the blend's start. */
+  class VocalSwap(
+    val frames: Int,
+    val outVocals: FloatArray,
+    val incVocals: FloatArray,
+    /** How much of the outgoing voice stays (1 all, 0 none). */
+    val outVoice: FloatArray,
+    /** How much of the next song's voice is taken out of its channel and played whole (0..1). */
+    val inLift: FloatArray,
+    val note: String,
+  )
+
+  /**
+   * A DJ's vocal swap, with the voice split off ([vocalSplit]): where the next song starts singing
+   * in the blend, its voice comes in whole over the outgoing beat (an a cappella on the other
+   * song's instrumental, its own beat still filtered under it), and the outgoing voice is taken
+   * out over the beat before, so two voices never sing over each other. Null when the next song
+   * does not sing in the blend, or there is no model.
+   */
+  private fun vocalSwap(src: BlendSources, tl: FloatArray, kT: Int, lFrames: Int, incOffset: Long, beatMs: Double, log: (String) -> Unit): VocalSwap? {
+    val umx = vocalSplit() ?: return null
+    val rate = src.rate
+    val outPiece = FloatArray(lFrames * 2) { i -> val k = kT * 2 + i; if (k < tl.size) tl[k] else 0f }
+    val incPiece = FloatArray(lFrames * 2) { i ->
+      val f = kT + i / 2 - incOffset - src.incStartFrame
+      if (f >= 0 && f < src.incFrames) src.inc[(f * 2 + i % 2).toInt()] else 0f
+    }
+    val t0 = System.nanoTime()
+    val inS = runCatching { umx.split(incPiece, rate) }.getOrNull() ?: return null
+    val inR = umx.ranges(inS)
+    // A line, not a shout or a chop.
+    val line = inR.firstOrNull { it.last - it.first >= 1_500 } ?: return null
+    val outS = runCatching { umx.split(outPiece, rate) }.getOrNull() ?: return null
+    val outR = umx.ranges(outS)
+    val b = (beatMs * rate / 1000).toInt().coerceAtLeast(1)
+    // A voice from the blend's very start comes in a bar into it: the outgoing voice is never cut
+    // dead on the first frame.
+    val s = maxOf(((line.first - ONSET_LAG_MS).coerceAtLeast(0) * rate / 1000).toInt(), 4 * b)
+    // Over the blend's last beat the next song's channel is whole again: its voice back in it.
+    val back = lFrames - b
+    if (s >= back) return null
+    val inLift = FloatArray(lFrames) { j ->
+      when {
+        j < s - b / 2 -> 0f
+        j < s -> smoothstep((j - (s - b / 2)).toFloat() / (b / 2))
+        j < back -> 1f
+        else -> 1f - smoothstep((j - back).toFloat() / b)
+      }
+    }
+    val outSings = outR.any { it.last * rate / 1000 > s - b }
+    val outVoice = FloatArray(lFrames) { j ->
+      if (!outSings) 1f
+      else when {
+        j < s - b -> 1f
+        j < s -> 1f - smoothstep((j - (s - b)).toFloat() / b)
+        else -> 0f
+      }
+    }
+    val note = "voices swapped: the next song's voice whole from %.1f s into the blend%s (split in %d ms)".format(
+      s.toDouble() / rate, if (outSings) ", the outgoing voice out" else "", (System.nanoTime() - t0) / 1_000_000,
+    )
+    log(note)
+    return VocalSwap(lFrames, outS.vocals, inS.vocals, outVoice, inLift, note)
   }
 
   // ---------------------------------------------------------------------------------------------
