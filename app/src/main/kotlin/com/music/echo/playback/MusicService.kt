@@ -7125,6 +7125,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     // Smart Crossmix: "Auto" is this planner's own choice; any other style is the listener's, over
     // the length preset, placed and beat-aligned by the same planner and rendered by the engine.
     val flavour = crossmixFlavour()
+    AutomixPlanner.specialEffects = dataStore.get(echo.music.iad1tya.constants.AutomixSpecialEffectsKey, false)
     val transition =
       if (flavour == AutomixPlanner.Flavour.NONE) {
         AutomixPlanner.plan(

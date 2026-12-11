@@ -1282,7 +1282,7 @@ object AutomixPlanner {
    */
   private fun pickFx(plan: Plan, out: Track, incoming: Track?): Fx {
     if (plan.flavour != Flavour.NONE) return Fx.NONE
-    val pool = if (plan.club) CLUB_FX else EXIT_FX
+    val pool = if (plan.club) CLUB_FX else if (specialEffects) EXIT_FX else PLAIN_EXIT_FX
     // Seeded by the pair: the same two songs, the same effect; spread evenly over pairs.
     // The seed scrambled first (splitmix64): pairs of similar lengths drew the same effect (five
     // tape stops in seven rap exits).
@@ -1296,6 +1296,15 @@ object AutomixPlanner {
   /** The effects of a club blend, and of an exit on the one (an echo out, or a blend not synced). */
   private val CLUB_FX = listOf(Fx.NONE, Fx.FILTER)
   private val EXIT_FX = listOf(Fx.ECHO, Fx.TAPE_STOP, Fx.FILTER, Fx.ROLL)
+  /** An exit with the special effects off: none, or the high-pass sweep. */
+  private val PLAIN_EXIT_FX = listOf(Fx.NONE, Fx.FILTER)
+  private val SPECIAL_FX = setOf(Fx.ECHO, Fx.TAPE_STOP, Fx.ROLL)
+
+  /**
+   * The special effects of an exit (echo, tape stop, beat roll): off unless the user turns them on.
+   * They came in untried on the phone and were heard as the drop in quality before a mix.
+   */
+  @Volatile var specialEffects = false
 
   /**
    * The next song's build under the outgoing song from [fromMs] (a phrase start), its drop landing
@@ -1673,7 +1682,8 @@ object AutomixPlanner {
       return Mix(
         outGain = 1f - smoothstep(ramp(p, echoFrom + 0.8f * beat, one + 0.1f * beat)),
         inGain = 0.6f * smoothstep(ramp(p, 0f, echoFrom)) + 0.4f * smoothstep(ramp(p, echoFrom, one + 0.05f * beat)),
-        outEcho = if (p in echoFrom..one) 0.8f else 0f,
+        // The echo only as a special effect (see [specialEffects]): otherwise it leaves dry on the one.
+        outEcho = if (plan.fx in SPECIAL_FX && p in echoFrom..one) 0.8f else 0f,
         outBassCut = smoothstep(ramp(p, 0.3f, echoFrom)),
         inBassCut = 1f - smoothstep(ramp(p, one - 0.02f * beat, one + 0.05f * beat)),
         outHighPass = 0.45f * smoothstep(ramp(p, 0.2f, one)),

@@ -986,7 +986,9 @@ object BlendRenderer {
       AutomixPlanner.Fx.FILTER -> AutomixPlanner.Fx.FILTER
       // A roll repeats the beat two before the one: a word in the last beat would be lost to it.
       AutomixPlanner.Fx.ROLL -> if (lastWordEnd != null && lastWordEnd > landOutMs - beatMs) AutomixPlanner.Fx.ECHO else AutomixPlanner.Fx.ROLL
-      else -> AutomixPlanner.Fx.ECHO
+      AutomixPlanner.Fx.ECHO -> AutomixPlanner.Fx.ECHO
+      // No effect: the outgoing song thins out and leaves dry on the one.
+      else -> AutomixPlanner.Fx.NONE
     }
     val curves = curves@{ p: Float ->
       val m = AutomixPlanner.Mix(
@@ -1022,6 +1024,7 @@ object BlendRenderer {
           outHighPass = 0.2f * smoothstep(ramp(p, 0f, land - 2 * one)) + 0.45f * smoothstep(ramp(p, land - 2 * one, land)),
           outGain = 1f - 0.6f * smoothstep(ramp(p, land - 0.05f * one, land + 0.2f * one)),
         )
+        AutomixPlanner.Fx.NONE -> m.copy(outEcho = 0f)
         else -> m
       }
       // Tempos far apart: no effect at all, a clean short crossfade on the phrase, as an automix does

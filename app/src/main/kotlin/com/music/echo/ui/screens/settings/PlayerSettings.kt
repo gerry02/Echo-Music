@@ -116,6 +116,8 @@ fun PlayerSettings(
     rememberPreference(CrossfadeDurationKey, defaultValue = 5f)
   val (automixDebugOverlay, onAutomixDebugOverlayChange) =
     rememberPreference(AutomixDebugOverlayKey, defaultValue = false)
+  val (mixSpecialEffects, onMixSpecialEffectsChange) =
+    rememberPreference(echo.music.iad1tya.constants.AutomixSpecialEffectsKey, defaultValue = false)
   val (mixPickBestAlways, onMixPickBestAlwaysChange) =
     rememberPreference(echo.music.iad1tya.constants.AutomixPickBestNextKey, defaultValue = false)
   val (crossfadeGapless, onCrossfadeGaplessChange) =
@@ -781,6 +783,28 @@ fun PlayerSettings(
                 )
               },
               onClick = { onAutomixDebugOverlayChange(!automixDebugOverlay) },
+            ),
+          )
+          // The Mix's special exit effects (echo, tape stop, beat roll): off unless turned on here.
+          add(
+            Material3SettingsItem(
+              icon = painterResource(R.drawable.graphic_eq),
+              title = { Text("Mix special effects") },
+              description = { Text("Echo, tape stop and beat roll on exits") },
+              trailingContent = {
+                Switch(
+                  checked = mixSpecialEffects,
+                  onCheckedChange = onMixSpecialEffectsChange,
+                  thumbContent = {
+                    Icon(
+                      painter = painterResource(id = if (mixSpecialEffects) R.drawable.check else R.drawable.close),
+                      contentDescription = null,
+                      modifier = Modifier.size(SwitchDefaults.IconSize),
+                    )
+                  },
+                )
+              },
+              onClick = { onMixSpecialEffectsChange(!mixSpecialEffects) },
             ),
           )
           // The mix's diagnostic log (plans, underruns, audio outputs, Android Auto, charger),
