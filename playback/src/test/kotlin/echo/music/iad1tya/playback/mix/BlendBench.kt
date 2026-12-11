@@ -335,6 +335,16 @@ class BlendBench {
     return "%.0f %% of its last 30 s, %d ranges, %d of 1.5 s+".format(cover, v.size, v.count { it.last - it.first >= 1_500 })
   }
 
+  /** Voice cover (Silero, ranges of 1.5 s or more) of the whole song, its first 20 s and last 30 s. */
+  private fun voiceSignals(x: FloatArray, durMs: Long): String {
+    val frames = x.size / 2
+    val v = silero.vocals(MonoPcm(FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 }, rate)).filter { it.last - it.first >= 1_500 }
+    fun cover(from: Long, to: Long) =
+      100.0 * v.sumOf { maxOf(0L, minOf(it.last.toLong(), to) - maxOf(it.first.toLong(), from)) } / maxOf(1L, to - from)
+    return "voice cover whole %.0f %%, head %.0f %%, tail %.0f %%".format(
+      cover(0, durMs), cover(0, minOf(durMs, 20_000)), cover(maxOf(0, durMs - 30_000), durMs))
+  }
+
   /** Silero's voice ranges within 10 s of [atMs], in song seconds. */
   private fun voiceNear(x: FloatArray, atMs: Long): String {
     val frames = x.size / 2
@@ -376,27 +386,37 @@ class BlendBench {
       File(out, "classify.txt").writeText(report.toString())
     }
     val exts = setOf("mp3", "flac", "m4a", "opus", "webm", "ogg", "wav")
-    class Song(val name: String, val pcm: FloatArray, val ms: Long, val track: AutomixPlanner.Track)
+    class Song(val name: String, val pcm: FloatArray, val ms: Long, val track: AutomixPlanner.Track, val voice: String)
     val cache = HashMap<File, Song?>()
     fun song(f: File): Song? = cache.getOrPut(f) {
       runCatching {
         val x = decode(f.path)
         val ms = x.size / 2 * 1000L / rate
         val r = analyze(x) ?: return@runCatching null
-        Song(f.nameWithoutExtension.take(40), x, ms, track(r, ms, sectionsOf(x, r)))
+        Song(f.nameWithoutExtension.take(40), x, ms, track(r, ms, sectionsOf(x, r)), voiceSignals(x, ms))
       }.getOrNull()
     }
     fun desc(s: Song): String {
       val t = s.track
-      return "%.1f bpm conf %.2f%s, dance %s, sung %s (voice %s..%s of %.0f s)".format(
-        t.bpm, t.confidence, if (t.hasBeat) "" else " (no beat)", t.dance, t.sung,
+      val drop = t.sections?.any { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP } == true
+      return "%.1f bpm conf %.2f%s, dance %s (drop %s), sung %s | %s | (voice %s..%s of %.0f s)".format(
+        t.bpm, t.confidence, if (t.hasBeat) "" else " (no beat)", t.dance, drop, t.sung, s.voice,
         t.firstVocalMs?.let { "%.0f".format(it / 1000.0) } ?: "-", t.lastVocalMs?.let { "%.0f".format(it / 1000.0) } ?: "-", s.ms / 1000.0,
       )
     }
-    for (d in dirs) {
-      val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name } ?: continue
-      log("== $d: ${files.size} songs")
-      for ((fa, fb) in files.zipWithNext()) {
+    val folders = dirs.map { d -> File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name }.orEmpty() }
+    // Each folder as a queue, then pairs across genres (the family is decided per pair): the k-th
+    // song of each folder into the k-th of the next one, and each folder's last into the next's first.
+    val cross = folders.indices.flatMap { i ->
+      val a = folders[i]
+      val b = folders[(i + 1) % folders.size]
+      if (a.isEmpty() || b.isEmpty() || folders.size < 2) emptyList()
+      else (0 until minOf(3, a.size, b.size)).map { a[it] to b[it] } + (b.first() to a.last())
+    }
+    val groups = dirs.zip(folders).map { (d, f) -> d to f.zipWithNext() } + ("across genres" to cross)
+    for ((d, pairs) in groups) {
+      log("== $d: ${pairs.size} pairs")
+      for ((fa, fb) in pairs) {
         val a = song(fa)
         val b = song(fb)
         if (a == null || b == null) {

@@ -1187,7 +1187,9 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     echo.music.iad1tya.playback.mix.MixDiagLog.init(java.io.File(filesDir, "mixlog"))
     diagLog("service", "created")
     runCatching {
-      registerReceiver(
+      // System broadcasts only: not exported (required from Android 14), the system still sends them.
+      androidx.core.content.ContextCompat.registerReceiver(
+        this,
         diagReceiver,
         android.content.IntentFilter().apply {
           addAction(Intent.ACTION_POWER_CONNECTED)
@@ -1196,8 +1198,9 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           addAction(android.app.UiModeManager.ACTION_ENTER_CAR_MODE)
           addAction(android.app.UiModeManager.ACTION_EXIT_CAR_MODE)
         },
+        androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
       )
-    }
+    }.onFailure { diagLog("service", "charger/car receiver not registered: $it") }
     // A song shown by a mix of a previous instance is not the one this player is on.
     MixDisplay.clear()
     instanceRef = java.lang.ref.WeakReference(this)
