@@ -383,6 +383,8 @@ class BlendBench {
     fun log(s: String) {
       println(s)
       report.appendLine(s)
+      // Another run may have emptied the folder meanwhile.
+      out.mkdirs()
       File(out, "classify.txt").writeText(report.toString())
     }
     val exts = setOf("mp3", "flac", "m4a", "opus", "webm", "ogg", "wav")
@@ -440,6 +442,15 @@ class BlendBench {
           val landIn = (plan.incomingStartMs + at * plan.overlapMs * plan.incomingSpeed).toLong()
           log("      lands out %.1f s (voice near: %s), in %.1f s (voice near: %s)".format(
             landOut / 1000.0, voiceNear(a.pcm, landOut), landIn / 1000.0, voiceNear(b.pcm, landIn)))
+          // Where the exit falls in the outgoing song's shape: its section, and how long after the
+          // start of the last drop before it (an exit right after a drop is what the user hears).
+          val secs = a.track.sections
+          fun sectionAt(t: Long) = secs?.firstOrNull { t >= it.startMs && t < it.endMs }?.kind?.name ?: "-"
+          val lastDrop = secs?.lastOrNull { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP && it.startMs <= plan.triggerMs }
+          log("      exit at %.1f s in %s (lands in %s), %s; sections: %s".format(
+            plan.triggerMs / 1000.0, sectionAt(plan.triggerMs), sectionAt(landOut),
+            lastDrop?.let { "%.0f beats after the last drop".format((plan.triggerMs - it.startMs) / a.track.periodMs) } ?: "no drop before it",
+            secs?.joinToString(" ") { "${it.kind.code}%.0f".format(it.startMs / 1000.0) } ?: "none"))
         }
       }
     }
