@@ -210,32 +210,25 @@ class PartExitTest {
       SongStructure.Part(186_250, 200_250, 30),
     )
 
+  /**
+   * A rap song is handed over underwater in its last 30 s (YumaPlayer's window), not as its
+   * second-to-last chorus ends: that left songs at 40-50 % ("cut in half"). Whatever its parts, and
+   * wherever the listener is.
+   */
   @Test
-  fun aRapSongIsLeftAsItsSecondToLastChorusEnds() {
-    val out = rap(verses)
-    val plan = AutomixPlanner.plan(out, next, positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
-    assertEquals(plan.reason, Style.ECHO_OUT, plan.style)
-    // The echoed beat ends the chorus: the exit is where the lead-in ends.
-    val bar = 4 * 60_000.0 / 90
-    val exit = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
-    assertTrue("exit at $exit, the chorus ends at 124250", kotlin.math.abs(exit - 124_250) <= bar / 2 + 1)
-  }
-
-  @Test
-  fun pastItsSecondToLastChorusItIsLeftAsTheLastOneEnds() {
-    val plan = AutomixPlanner.plan(rap(verses), next, positionMs = 130_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
-    val bar = 4 * 60_000.0 / 90
-    val exit = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
-    assertTrue("exit at $exit, the last chorus ends at 186250", kotlin.math.abs(exit - 186_250) <= bar / 2 + 1)
-  }
-
-  @Test
-  fun withNoChorusItIsLeftOnItsLastChangeOfSound() {
-    val flat = verses.map { it.copy(repeat = 40) }
-    val plan = AutomixPlanner.plan(rap(flat), next, positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000)!!
-    val bar = 4 * 60_000.0 / 90
-    val exit = plan.triggerMs + plan.overlapMs * plan.bassSwapAt
-    assertTrue("exit at $exit, on a part's end", verses.dropLast(1).any { kotlin.math.abs(exit - it.endMs) <= bar / 2 + 1 })
+  fun aRapSongIsHandedOverUnderwaterInItsLast30Seconds() {
+    for (parts in listOf(verses, verses.map { it.copy(repeat = 40) })) {
+      for (position in listOf(60_000L, 130_000L)) {
+        val out = rap(parts)
+        val plan = AutomixPlanner.plan(out, next, positionMs = position, fadeMs = 8_000, tailRoomMs = 7_000)!!
+        assertTrue(plan.reason, plan.underwater)
+        val end = out.audibleEndMs
+        val blendEnd = plan.triggerMs + plan.overlapMs
+        assertTrue("starts at ${plan.triggerMs}, the music ends at $end", plan.triggerMs >= end - 30_000 - 1)
+        assertTrue("ends at $blendEnd, past $end", blendEnd <= end)
+        assertTrue("leaves ${end - blendEnd} ms unplayed", end - blendEnd <= 12_000)
+      }
+    }
   }
 
   @Test

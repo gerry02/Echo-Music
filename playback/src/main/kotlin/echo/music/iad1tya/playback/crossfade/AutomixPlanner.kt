@@ -6,6 +6,8 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.log10
+import kotlin.math.ln
 import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -250,6 +252,8 @@ object AutomixPlanner {
     val flavour: Flavour = Flavour.NONE,
     /** The club blend's curves (see clubBlend). */
     val club: Boolean = false,
+    /** YumaPlayer's "underwater" curves (see underwater and underwaterMix): a sung song's exit. */
+    val underwater: Boolean = false,
     /** The DJ effect over an automatic transition (see pickFx). */
     val fx: Fx = Fx.NONE,
   )
@@ -460,14 +464,19 @@ object AutomixPlanner {
       return (echoOut(out, incoming, speed, earliest, tailRoomMs) ?: echoOut(out, incoming, 1f, earliest, tailRoomMs))
         ?.let { it.copy(reason = "${it.reason}: a sung song left between two of its parts") }
     }
+    // A sung song (not two dance tracks): YumaPlayer's underwater hand-over in its last 30 s.
+    fun underwaterPlan(): Plan? =
+      if (force == null && incoming != null && out.sung) underwater(out, incoming, earliest, beatSync) else null
     // Two dance tracks: blended first, sung or not; the echo only if no blend fits.
     val clubPair = incoming != null && out.dance && incoming.dance
+    if (!clubPair) underwaterPlan()?.let { return it }
     if (!clubPair) echoPlan()?.let { return it }
     // Both songs' shapes known: the transition is chosen for the pair among all the styles.
     if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat && (out.sections != null || force != null)) {
       choose(out, incoming, earliest, fadeMs, tailRoomMs, force)?.let { return it }
       if (force != null) return null
     }
+    if (clubPair) underwaterPlan()?.let { return it }
     if (clubPair) echoPlan()?.let { return it }
     if (beatSync && incoming != null && out.hasBeat && incoming.hasBeat) {
       val ratio = unstretched(foldRatio(out.bpm / incoming.bpm))
@@ -636,7 +645,8 @@ object AutomixPlanner {
    */
   private fun partExit(out: Track, earliest: Double, end: Double): Double? {
     val parts = out.parts ?: return null
-    val from = maxOf(earliest, out.durationMs * 0.5)
+    // From 70 % of the song: the exits at 40-50 % were heard as the song cut in half.
+    val from = maxOf(earliest, out.durationMs * 0.7)
     fun ok(t: Double) = t in from..end
     // Choruses: parts that come back closely and last 10 s at least, touching ones one block.
     val blocks = ArrayList<Double>()
@@ -651,7 +661,7 @@ object AutomixPlanner {
     fun onBar(t: Double) = if (out.hasBeat) snapNearest(t, out.tailBars, bar) else t
     // The second-to-last chorus may end a little before half the song (rap: 42-49 % in the songs
     // measured): from 40 % on.
-    blocks.getOrNull(blocks.size - 2)?.let(::onBar)?.takeIf { it in maxOf(earliest, out.durationMs * 0.4)..end }?.let { return it }
+    blocks.getOrNull(blocks.size - 2)?.let(::onBar)?.takeIf(::ok)?.let { return it }
     blocks.lastOrNull()?.let(::onBar)?.takeIf(::ok)?.let { return it }
     return parts.dropLast(1).map { onBar(it.endMs.toDouble()) }.lastOrNull(::ok)
   }
@@ -1270,6 +1280,113 @@ object AutomixPlanner {
    * comes after it. Its first bar when the drums are not known, or the line would be past 40 %
    * of the song.
    */
+  /**
+   * A sung song's exit, as YumaPlayer (GPL-3.0, CrossmixPlanner exitScore) places it: the whole
+   * hand-over within the last 30 s of its music, leaving at most 12 s of it unplayed, on the bar
+   * scored best:
+   * - the hand-over (the middle, where the basses swap) on a phrase line: 8 bars 0.9, 4 bars 0.54,
+   *   2 bars 0.22 (bars counted from the section start before it);
+   * - the music dropping away there (an outro starting): + 0.6 x the energy drop;
+   * - each second of music left unplayed past 4 s: - 0.06;
+   * - the last line still being sung there: - 0.35; it just ended (within 2.5 s): + 0.15.
+   * 16 beats (8 when that is over 16 s), or 8 s without a beat; the next song from its first bar,
+   * at the outgoing tempo when the two are close (beat-matched), else at its own.
+   * Curves: [underwaterMix]. Null when nothing fits.
+   */
+  private fun underwater(out: Track, incoming: Track, earliest: Long, beatSync: Boolean): Plan? {
+    val matched = beatSync && out.hasBeat && incoming.hasBeat
+    val ratio = if (matched) unstretched(foldRatio(out.bpm / incoming.bpm)) else 1f
+    val locked = matched && abs(ratio - 1f) <= MAX_TEMPO_CHANGE
+    val p = out.periodMs
+    val bar = 4 * p
+    // Not beat-matched: at most 8.5 s, as Yuma keeps an unmatched overlap (two beats apart).
+    val beats = if (out.hasBeat) (if (16 * p <= (if (locked) UNDERWATER_MAX_MS else UNDERWATER_UNMATCHED_MS)) 16 else 8) else 0
+    val len = if (beats > 0) beats * p else UNDERWATER_PLAIN_MS
+    val end = out.audibleEndMs
+    val from = maxOf(earliest.toDouble(), end - UNDERWATER_WINDOW_MS)
+    val starts =
+      if (out.hasBeat) generateSequence(snapUp(from, out.tailBars, bar)) { it + bar }.takeWhile { it + len <= end - 150 }.toList()
+      else generateSequence(from) { it + 1_000.0 }.takeWhile { it + len <= end - 150 }.toList()
+    val sections = out.sections.orEmpty()
+    val lastLine = out.lastVocalMs?.takeIf { it > out.durationMs - BeatAnalyzer.VOICE_TAIL_MS + 1_000 }?.toDouble()
+    fun energyAt(t: Double) = sections.firstOrNull { t >= it.startMs && t < it.endMs }?.energy?.div(100.0)
+    fun phrase(swap: Double): Double {
+      if (!out.hasBeat) return 0.0
+      val lineStart = sections.lastOrNull { it.startMs <= swap + bar / 3 }?.startMs?.toDouble() ?: out.tailBars
+      val k = Math.round((swap - lineStart) / bar).toInt()
+      return when {
+        abs(swap - (lineStart + k * bar)) > bar / 3 -> 0.0
+        k % 8 == 0 -> 1.0
+        k % 4 == 0 -> 0.6
+        k % 2 == 0 -> 0.25
+        else -> 0.0
+      }
+    }
+    fun score(start: Double): Double? {
+      val skipped = (end - (start + len)) / 1000
+      if (skipped > 12) return null
+      val swap = start + len / 2
+      val drop = ((energyAt(swap - 3_000) ?: 0.0) - (energyAt(swap + 3_000) ?: 0.0)).coerceIn(-0.3, 0.5)
+      val lyric = lastLine?.let { line -> if (swap < line - 200) -0.35 else if (swap - line in 0.0..2_500.0) 0.15 else 0.0 } ?: 0.0
+      return phrase(swap) * 0.9 - maxOf(0.0, skipped - 4) * 0.06 + drop * 0.6 + lyric
+    }
+    val (start, _) = starts.mapNotNull { t -> score(t)?.let { t to it } }.maxByOrNull { it.second } ?: return null
+    val inFirstBar =
+      if (incoming.hasBeat) snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, incoming.periodMs * 4)
+      else (incoming.trustedFirstSoundMs ?: 0L).toDouble()
+    val speed = if (locked) ratio else 1f
+    return Plan(
+      style = if (locked) Style.BEAT_MATCH else Style.SMOOTH,
+      triggerMs = start.roundToLong(),
+      incomingStartMs = inFirstBar.roundToLong().coerceAtLeast(0L),
+      overlapMs = len.roundToLong(),
+      incomingSpeed = speed,
+      restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * p).roundToLong(),
+      bassSwapAt = 0.5f,
+      beatFraction = if (beats > 0) 1f / beats else 0.05f,
+      filters = true,
+      underwater = true,
+      reason = "underwater hand-over ${if (beats > 0) "$beats beats" else "%.0f s".format(len / 1000)} in the last 30 s" +
+        if (locked) ", beat-matched" else ", at its own tempo",
+    )
+  }
+
+  /**
+   * YumaPlayer's (GPL-3.0, MusicServiceCrossfadeMath: Copyright (C) 2026 MuwMix) underwater
+   * hand-over, the shape of its code:
+   * - the outgoing song dives under a low-pass: open to 5 %, down to 2.2 kHz by 35 %, held there
+   *   to 45 %, then down to 1 kHz at the end (smoothstep between);
+   * - its level: 1 until 45 %, then a smoothstep to 0; the next song's: 0 until 30 %, then a
+   *   smoothstep to 1; the outgoing one capped by what the next one has taken (their sum <= 1);
+   * - the basses swap between 45 % and 55 %: the next song's bass to 0.55 at the middle, then to
+   *   1, the outgoing one's the rest; each no lower than -24 dB.
+   */
+  fun underwaterMix(p: Float): Mix {
+    fun ss(t: Float): Float = t.coerceIn(0f, 1f).let { it * it * (3 - 2 * it) }
+    val lpHz =
+      when {
+        p <= 0.05f -> 20_000.0
+        p <= 0.35f -> 20_000.0 + (2_200.0 - 20_000.0) * ss((p - 0.05f) / 0.30f)
+        p <= 0.45f -> 2_200.0
+        else -> 2_200.0 + (1_000.0 - 2_200.0) * ss((p - 0.45f) / 0.55f)
+      }
+    // The strip's low-pass runs 20 kHz (0) to 700 Hz (1), even in log frequency.
+    val lowPass = (ln(lpHz / 20_000.0) / ln(700.0 / 20_000.0)).toFloat().coerceIn(0f, 1f)
+    val phase = ((p - 0.45f) / 0.10f).coerceIn(0f, 1f)
+    val inBass = if (phase <= 0.5f) phase / 0.5f * 0.55f else 0.55f + (phase - 0.5f) / 0.5f * 0.45f
+    // A bass level as the strip's cut: 0 open, 1 at its -26 dB shelf; -24 dB at most.
+    fun cut(linear: Float): Float = (-20 * log10(linear.coerceAtLeast(0.0631f).toDouble()) / 26.0).toFloat().coerceIn(0f, 24f / 26f)
+    val inGain = if (p < 0.30f) 0f else ss((p - 0.30f) / 0.70f)
+    val outStage = if (p <= 0.45f) 1f else 1f - ss((p - 0.45f) / 0.55f)
+    return Mix(
+      outGain = minOf(outStage, 1f - inGain),
+      inGain = inGain,
+      outLowPass = lowPass,
+      outBassCut = cut(1f - inBass),
+      inBassCut = cut(inBass),
+    )
+  }
+
   private fun clubMixIn(incoming: Track, inFirstBar: Double, firstPeak: Double): Double {
     val p = incoming.periodMs
     val drumsIn = incoming.drumsInMs?.toDouble() ?: return inFirstBar
@@ -1324,7 +1441,7 @@ object AutomixPlanner {
    * gets the same one), among those that suit it. Manual styles keep their own.
    */
   private fun pickFx(plan: Plan, out: Track, incoming: Track?): Fx {
-    if (plan.flavour != Flavour.NONE) return Fx.NONE
+    if (plan.flavour != Flavour.NONE || plan.underwater) return Fx.NONE
     val pool = if (plan.club) CLUB_FX else if (specialEffects) EXIT_FX else PLAIN_EXIT_FX
     // Seeded by the pair: the same two songs, the same effect; spread evenly over pairs.
     // The seed scrambled first (splitmix64): pairs of similar lengths drew the same effect (five
@@ -1697,6 +1814,11 @@ object AutomixPlanner {
   private const val MIN_LOOP_ENERGY = 30
   /** Room the player needs after a transition that does not stretch the next song. */
   private const val HANDOVER_ROOM_MS = 1_500L
+  /** The underwater hand-over: within the last 30 s, at most 16 s (8 s without a beat). */
+  private const val UNDERWATER_WINDOW_MS = 30_000.0
+  private const val UNDERWATER_MAX_MS = 16_000.0
+  private const val UNDERWATER_PLAIN_MS = 8_000.0
+  private const val UNDERWATER_UNMATCHED_MS = 8_500.0
 
   /** Length of an echo out, in outgoing beats: 7 bars of lead-in, a bar of repeats. */
   /** The club blend ends this long before the outgoing song does: the player is moved after it. */
@@ -1710,6 +1832,7 @@ object AutomixPlanner {
 
   fun mixAt(plan: Plan, progress: Float): Mix {
     val p = progress.coerceIn(0f, 1f)
+    if (plan.underwater) return underwaterMix(p)
     if (plan.flavour != Flavour.NONE) return flavourMix(plan, p)
     if (plan.club) return clubMix(plan, p)
     if (plan.style == Style.BEAT_MATCH && plan.dropOnCue) return dropOnCue(plan, p)

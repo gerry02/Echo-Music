@@ -295,7 +295,7 @@ object BlendRenderer {
       val synced = sync(src, plan, kT, tracker, outMono, incMono, outBeats, incBeats, outFit, incFit, outSongEndMs, log, timeUp)
       return synced.first ?: unsynced(src, plan, kT, outSongEndMs, synced.second)
     }
-    if (loops || (plan.style == AutomixPlanner.Style.SMOOTH && bothBeat)) {
+    if (loops || (plan.style == AutomixPlanner.Style.SMOOTH && bothBeat && !plan.underwater)) {
       return echoCut(src, plan, outSongEndMs, if (loops) "a looped transition is not rendered: echo cut" else "two beats not to be laid over each other: echo cut")
     }
     return asPlanned(src, plan, kT, "no common beat to keep: as planned, at its own tempo")
@@ -854,7 +854,10 @@ object BlendRenderer {
    * techno record, a few beats from the end, was the fallback heard most and sounded worst.
    */
   private fun unsynced(src: BlendSources, plan: AutomixPlanner.Plan, kT: Int, outSongEndMs: Long, why: String): RenderedBlend? =
-    if (plan.club) longFade(src, plan, kT, outSongEndMs, "$why: long fade") ?: echoCut(src, plan, outSongEndMs, "$why: echo cut")
+    // The underwater hand-over keeps the two songs apart by itself (the next one silent until 30 %,
+    // the outgoing one dull and fading from 45 %): as planned, each at its own tempo.
+    if (plan.underwater) asPlanned(src, plan.copy(incomingSpeed = 1f), kT, "$why: underwater at their own tempos")
+    else if (plan.club) longFade(src, plan, kT, outSongEndMs, "$why: long fade") ?: echoCut(src, plan, outSongEndMs, "$why: echo cut")
     else echoCut(src, plan, outSongEndMs, "$why: echo cut")
 
   /**
