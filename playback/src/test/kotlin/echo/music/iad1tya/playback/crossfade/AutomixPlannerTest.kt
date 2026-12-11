@@ -99,34 +99,38 @@ class AutomixPlannerTest {
   }
 
   @Test
-  fun farTemposGetAShortFilteredSwapTheirDrumsNeverTogether() {
+  fun farTemposGetYumasPlainFadeEachAtItsOwnTempo() {
+    // A quarter apart: no stretch, no filters, YumaPlayer's 9 s equal-power fade (family C).
     val plan = AutomixPlanner.plan(track(), track(bpm = 90f), positionMs = 60_000, fadeMs = 6_000)!!
     assertEquals(Style.SMOOTH, plan.style)
     assertEquals(1f, plan.incomingSpeed)
-    // A quarter apart: the two grids are out of phase within a bar or two, so the fade is short —
-    // a swap, not the sixteen seconds of both drum kits fighting it used to be.
-    assertTrue("${plan.overlapMs}", plan.overlapMs < AutomixPlanner.FILTERED_BLEND_MS)
-    // The outgoing song is dull (drums and highs under the low-pass) before the next one is up.
-    val early = AutomixPlanner.mixAt(plan, 0.3f)
-    assertTrue(early.outLowPass > 0.5f)
-    assertTrue(early.inGain < 0.2f)
-    // One bassline at a time.
-    for (i in 0..100) {
-      val m = AutomixPlanner.mixAt(plan, i / 100f)
-      assertTrue(m.outBassCut + m.inBassCut >= 0.99f)
-    }
+    assertTrue(plan.reason, plan.fade)
+    val mid = AutomixPlanner.mixAt(plan, 0.5f)
+    assertEquals(0f, mid.outLowPass, 0f)
+    assertEquals(0f, mid.outBassCut, 0f)
   }
 
   @Test
-  fun temposApartLeaveOnTheEchoInsteadOfALongFade() {
-    // Two songs with a phrase to leave on: the outgoing song ends on the last beat of its phrase,
-    // the echo rings over the next one's first beat. No common tempo needed, and no fade of two
-    // grids drifting apart.
+  fun temposApartFadeInTheLast30Seconds() {
+    // YumaPlayer's plain fade: 9 s, within the last 30 s of the music, the player's room kept.
     val out = outgoingWithSections()
     val incoming = track(bpm = 76f, mixIn = 15_000, durationMs = 240_000)
     val plan = AutomixPlanner.plan(out, incoming, 60_000, 6_000)!!
-    assertEquals(Style.ECHO_OUT, plan.style)
-    assertTrue(plan.reason, plan.reason.contains("tempos apart"))
+    assertTrue(plan.reason, plan.fade)
+    assertEquals(9_000L, plan.overlapMs)
+    assertTrue("${plan.triggerMs}", plan.triggerMs >= out.audibleEndMs - 30_000 - 1)
+    assertTrue("${plan.triggerMs}", plan.triggerMs + plan.overlapMs <= out.audibleEndMs)
+  }
+
+  @Test
+  fun theFadesMidDuckLowersTheInPhasePeak() {
+    // YumaPlayer's OutgoingMidDuckTest: the two in phase stay at or under 1.25 (1.41 unducked).
+    for (i in 0..1000) {
+      val m = AutomixPlanner.fadeMix(i / 1000f)
+      assertTrue("p=${i / 1000f}", m.outGain + m.inGain <= 1.25f)
+    }
+    assertEquals(1f, AutomixPlanner.fadeMix(0f).outGain, 1e-4f)
+    assertEquals(1f, AutomixPlanner.fadeMix(1f).inGain, 1e-4f)
   }
 
   @Test
@@ -373,12 +377,8 @@ class AutomixPlannerTest {
   }
 
   @Test
-  fun smoothWithBeatsThinsTheDrumsButBalladsStayClean() {
-    val beats = AutomixPlanner.plan(track(), track(bpm = 90f), 60_000, 6_000)!!
-    assertTrue(beats.filters)
-    assertTrue(AutomixPlanner.mixAt(beats, 0.9f).outLowPass > 0.3f)
-    // Highs leave with the outgoing song: no high-pass that would leave only its hi-hats.
-    assertEquals(0f, AutomixPlanner.mixAt(beats, 0.9f).outHighPass, 0f)
+  fun balladsStayClean() {
+    // Two songs with no beat: the plain fade, no filters.
     val ballad = AutomixPlanner.plan(track(confidence = 0f), track(confidence = 0f), 60_000, 6_000)!!
     assertFalse(ballad.filters)
     assertEquals(0f, AutomixPlanner.mixAt(ballad, 0.9f).outLowPass, 0f)

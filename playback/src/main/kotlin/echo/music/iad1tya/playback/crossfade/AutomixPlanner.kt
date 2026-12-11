@@ -5,6 +5,7 @@ import echo.music.iad1tya.playback.audio.SongStructure
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.log10
 import kotlin.math.ln
@@ -254,9 +255,15 @@ object AutomixPlanner {
     val club: Boolean = false,
     /** YumaPlayer's "underwater" curves (see underwater and underwaterMix): a sung song's exit. */
     val underwater: Boolean = false,
+    /** YumaPlayer's plain fade (see fadeOut and fadeMix): two songs whose tempos are apart. */
+    val fade: Boolean = false,
     /** The DJ effect over an automatic transition (see pickFx). */
     val fx: Fx = Fx.NONE,
-  )
+  ) {
+    /** A hand-over with curves of its own that keep the two songs apart, synced or not. */
+    val ownCurves: Boolean
+      get() = underwater || fade
+  }
 
   /** DJ effects over an automatic transition, for variety. */
   enum class Fx {
@@ -484,8 +491,8 @@ object AutomixPlanner {
       if (abs(ratio - 1f) <= MAX_TEMPO_CHANGE) {
         beatMatch(out, incoming, ratio, earliest, tailRoomMs)?.let { return it }
       }
-      // Tempos too far apart to lay one over the other: a long filtered fade (see smooth), the
-      // outgoing drums and highs gone before the incoming song is up, so the rhythms never meet.
+      // Tempos too far apart to lay one over the other: Yuma's plain fade in the last 30 s.
+      if (force == null) fadeOut(out, incoming, earliest, tailRoomMs)?.let { return it }
     }
     return smooth(out, incoming, earliest, fadeMs, beatSync, tailRoomMs)
   }
@@ -565,6 +572,7 @@ object AutomixPlanner {
         else -> "on the one"
       },
     )
+    if (!closeTempo && force == null) fadeOut(out, incoming, earliest, tailRoomMs)?.let { return it }
     if (!closeTempo) {
       val voiceToTheEnd = out.lastVocalMs?.let { it >= (out.lastPowerEndMs ?: out.durationMs) - 12_000 } == true
       // Tempos apart: two grids laid over each other for sixteen seconds are out of phase within a
@@ -1404,6 +1412,51 @@ object AutomixPlanner {
     )
   }
 
+  /**
+   * Two songs whose tempos are too far apart to lay one over the other, as YumaPlayer (GPL-3.0,
+   * CrossmixPlanner.smoothFade, Copyright (C) 2026 MuwMix) hands them over: a 9 s fade in the last
+   * 30 s of the music, starting as the last line ends when that fits, else as late as it can (the
+   * player's hand-over room kept), on a bar; the next song from its first sound. Curves: [fadeMix].
+   */
+  private fun fadeOut(out: Track, incoming: Track, earliest: Long, tailRoomMs: Long): Plan? {
+    val end = out.audibleEndMs
+    val latest = end - roomAfter(1f, tailRoomMs) - FADE_MS
+    val first = maxOf(earliest.toDouble(), end - UNDERWATER_WINDOW_MS)
+    if (latest < first) return null
+    val lastLine = out.lastVocalMs?.takeIf { it > out.durationMs - BeatAnalyzer.VOICE_TAIL_MS + 1_000 }?.toDouble()
+    var start = lastLine?.takeIf { it in first..latest } ?: latest
+    if (out.hasBeat) {
+      val bar = 4 * out.periodMs
+      start = snapUp(start, out.tailBars, bar).takeIf { it <= latest } ?: snapDown(start, out.tailBars, bar)
+      if (start < first) return null
+    }
+    return Plan(
+      style = Style.SMOOTH,
+      triggerMs = start.roundToLong(),
+      incomingStartMs = (incoming.trustedFirstSoundMs ?: 0L).coerceAtLeast(0L),
+      overlapMs = FADE_MS.roundToLong(),
+      incomingSpeed = 1f,
+      restoreMs = 0L,
+      bassSwapAt = 0.5f,
+      beatFraction = 1f / 16,
+      fade = true,
+      reason = "fade 9 s in the last 30 s, tempos apart" + if (lastLine != null && start >= lastLine) ", after the last line" else "",
+    )
+  }
+
+  /**
+   * YumaPlayer's plain crossfade (MusicServiceCrossfadeMath, Copyright (C) 2026 MuwMix): equal
+   * power (the next song sin, the outgoing one cos), the outgoing one ducked a further
+   * -6 dB x sin^2: the two in phase peak at 1.21 instead of 1.41 (Yuma's test allows 1.25); the
+   * limiter takes the rest.
+   */
+  fun fadeMix(p: Float): Mix {
+    val a = p.coerceIn(0f, 1f) * (PI / 2)
+    val s = sin(a)
+    val duck = Math.pow(10.0, -6.0 * s * s / 20.0)
+    return Mix(outGain = (cos(a) * duck).toFloat().coerceAtLeast(0f), inGain = s.toFloat())
+  }
+
   private fun clubMixIn(incoming: Track, inFirstBar: Double, firstPeak: Double): Double {
     val p = incoming.periodMs
     val drumsIn = incoming.drumsInMs?.toDouble() ?: return inFirstBar
@@ -1458,7 +1511,7 @@ object AutomixPlanner {
    * gets the same one), among those that suit it. Manual styles keep their own.
    */
   private fun pickFx(plan: Plan, out: Track, incoming: Track?): Fx {
-    if (plan.flavour != Flavour.NONE || plan.underwater) return Fx.NONE
+    if (plan.flavour != Flavour.NONE || plan.ownCurves) return Fx.NONE
     val pool = if (plan.club) CLUB_FX else if (specialEffects) EXIT_FX else PLAIN_EXIT_FX
     // Seeded by the pair: the same two songs, the same effect; spread evenly over pairs.
     // The seed scrambled first (splitmix64): pairs of similar lengths drew the same effect (five
@@ -1836,6 +1889,8 @@ object AutomixPlanner {
   private const val UNDERWATER_MAX_MS = 16_000.0
   private const val UNDERWATER_PLAIN_MS = 8_000.0
   private const val UNDERWATER_UNMATCHED_MS = 8_500.0
+  /** Yuma's plain fade: 9 s. */
+  private const val FADE_MS = 9_000.0
 
   /** Length of an echo out, in outgoing beats: 7 bars of lead-in, a bar of repeats. */
   /** The club blend ends this long before the outgoing song does: the player is moved after it. */
@@ -1850,6 +1905,7 @@ object AutomixPlanner {
   fun mixAt(plan: Plan, progress: Float): Mix {
     val p = progress.coerceIn(0f, 1f)
     if (plan.underwater) return underwaterMix(p)
+    if (plan.fade) return fadeMix(p)
     if (plan.flavour != Flavour.NONE) return flavourMix(plan, p)
     if (plan.club) return clubMix(plan, p)
     if (plan.style == Style.BEAT_MATCH && plan.dropOnCue) return dropOnCue(plan, p)
