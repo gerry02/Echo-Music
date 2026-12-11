@@ -402,9 +402,11 @@ class BlendBench {
     fun desc(s: Song): String {
       val t = s.track
       val drop = t.sections?.any { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP } == true
-      return "%.1f bpm conf %.2f%s, dance %s (drop %s), sung %s | %s | (voice %s..%s of %.0f s)".format(
+      return "%.1f bpm conf %.2f%s, dance %s (drop %s), sung %s | %s | (voice %s..%s of %.0f s) | drums in %s s, first sound %s s, first drop %s s".format(
         t.bpm, t.confidence, if (t.hasBeat) "" else " (no beat)", t.dance, drop, t.sung, s.voice,
         t.firstVocalMs?.let { "%.0f".format(it / 1000.0) } ?: "-", t.lastVocalMs?.let { "%.0f".format(it / 1000.0) } ?: "-", s.ms / 1000.0,
+        t.drumsInMs?.let { "%.1f".format(it / 1000.0) } ?: "-", t.trustedFirstSoundMs?.let { "%.1f".format(it / 1000.0) } ?: "-",
+        t.sections?.firstOrNull { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP }?.let { "%.1f".format(it.startMs / 1000.0) } ?: "-",
       )
     }
     val folders = dirs.map { d -> File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name }.orEmpty() }
@@ -561,10 +563,9 @@ class BlendBench {
     return x.copyOfRange(s * 2, e * 2)
   }
 
-  private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): Pair<List<SongStructure.Section>?, List<SongStructure.Part>?> {
+  private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): Triple<List<SongStructure.Section>?, List<SongStructure.Part>?, Long?> {
     val feat = SongStructure.Features(rate)
     val frames = x.size / 2
-    val t0 = System.nanoTime()
     // In blocks, as the phone's decoder hands them over.
     val mono = FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 }
     var at = 0
@@ -573,13 +574,15 @@ class BlendBench {
       feat.add(mono.copyOfRange(at, at + n))
       at += n
     }
-    println("section features: %.2f s for %.0f s of audio".format((System.nanoTime() - t0) / 1e9, frames / rate.toDouble()))
     val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
-    return SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate) to
-      SongStructure.parts(feat, r.bpm, anchor, frames * 1000L / rate)
+    return Triple(
+      SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate),
+      SongStructure.parts(feat, r.bpm, anchor, frames * 1000L / rate),
+      SongStructure.drumsInMs(feat, r.bpm, anchor),
+    )
   }
 
-  private fun track(r: BeatAnalyzer.Result, durationMs: Long, sp: Pair<List<SongStructure.Section>?, List<SongStructure.Part>?>) =
+  private fun track(r: BeatAnalyzer.Result, durationMs: Long, sp: Triple<List<SongStructure.Section>?, List<SongStructure.Part>?, Long?>) =
     AutomixPlanner.Track(
       bpm = r.bpm,
       confidence = r.confidence,
@@ -598,6 +601,7 @@ class BlendBench {
       lastVocalMs = r.lastVocalMs,
       sections = sp.first,
       parts = sp.second,
+      drumsInMs = sp.third,
     )
 
   /** The windows the phone analyzes: 18 s mid, the first 20 s, the last 30 s. */

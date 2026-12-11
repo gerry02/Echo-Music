@@ -88,6 +88,8 @@ object AutomixPlanner {
     val sections: List<SongStructure.Section>? = null,
     /** Its verses and choruses from its sound ([SongStructure.parts]), when its whole length was analysed. */
     val parts: List<SongStructure.Part>? = null,
+    /** Where its drums are established ([SongStructure.drumsInMs]), when its whole length was analysed. */
+    val drumsInMs: Long? = null,
   ) {
     /**
      * The first drop near the start: where its intro (or the breakdown after a short hot opening)
@@ -1207,10 +1209,11 @@ object AutomixPlanner {
     fun resolved(b: Double, len: Double) =
       drops.none { (b - it) in 0.0..31.9 } && drops.none { it > b && it <= b + len + 8 }
     val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, incoming.periodMs * 4)
-    // Room in the next song before its first drop: the blend should not run into it.
     val firstPeak = incoming.sections?.firstOrNull { it.kind == SongStructure.Kind.DROP && it.startMs > inFirstBar + 1_000 }
       ?.startMs?.toDouble() ?: incoming.durationMs.toDouble()
-    val roomIn = maxOf((firstPeak - inFirstBar) / incoming.periodMs, 16.0)
+    val inStart = clubMixIn(incoming, inFirstBar, firstPeak)
+    // Room in the next song before its first drop: the blend should not run into it.
+    val roomIn = maxOf((firstPeak - inStart) / incoming.periodMs, 16.0)
     fun length(b: Double, guard: Boolean): Double? =
       listOf(32.0, 16.0, 8.0).firstOrNull { len ->
         b + len <= limit - 1 && len <= roomIn + 0.5 && time(b) >= earliest && (!guard || resolved(b, len))
@@ -1238,13 +1241,13 @@ object AutomixPlanner {
     // Two voices over each other only if both sing in the blend: a voice on one side over the other's
     // instrumental is just a song with a vocal.
     val outSings = outLine?.let { it > trigger + p } == true
-    val inSings = !withStems && incoming.firstVocalMs?.let { it < inFirstBar + beats * incoming.periodMs } == true
+    val inSings = !withStems && incoming.firstVocalMs?.let { it < inStart + beats * incoming.periodMs } == true
     if (outSings && inSings) return null
     if (outLine?.let { it > swapOut + p } == true) return null
     return Plan(
       style = Style.BEAT_MATCH,
       triggerMs = trigger.roundToLong(),
-      incomingStartMs = inFirstBar.roundToLong().coerceAtLeast(0L),
+      incomingStartMs = inStart.roundToLong().coerceAtLeast(0L),
       overlapMs = blend.roundToLong(),
       incomingSpeed = speed,
       restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * p).roundToLong(),
@@ -1253,8 +1256,32 @@ object AutomixPlanner {
       filters = true,
       club = true,
       reason = "club blend ${beats.toInt()} beats " + (if (atOutro != null) "on the outro" else "after the drop has played out") +
-        ", from the next song's first bar",
+        if (inStart > inFirstBar + 1) ", from the next song's drums (${(inStart / 1000).roundToLong()} s)" else ", from the next song's first bar",
     )
+  }
+
+  /**
+   * Where the club blend starts the next song, as ClubCraft (MIT/Apache-2.0, cues.rs) places its
+   * mix-in: the 8-bar line (counted from its first bar with sound) where its drums are established
+   * (drums coming in up to 2 bars after a line count from that line), at least 32 beats before
+   * its first drop and its first voice, so the blend plays over intro material and the drop
+   * comes after it. Its first bar when the drums are not known, or the line would be past 40 %
+   * of the song.
+   */
+  private fun clubMixIn(incoming: Track, inFirstBar: Double, firstPeak: Double): Double {
+    val p = incoming.periodMs
+    val drumsIn = incoming.drumsInMs?.toDouble() ?: return inFirstBar
+    val rel = (drumsIn - inFirstBar) / p
+    val line = Math.floor(rel / 32 + 1e-6) * 32
+    var m = if (rel - line <= 8 + 1e-6) line else line + 32
+    // A first line only where one was heard: "none in the window" is stored as the window's end.
+    val firstLine = incoming.firstVocalMs?.takeIf { it < HEAD_WINDOW_MS - 1_000 }?.toDouble() ?: Double.MAX_VALUE
+    val limit = (minOf(firstPeak, firstLine) - inFirstBar) / p - 32
+    if (m > limit) m = Math.floor(maxOf(limit, 0.0) / 32) * 32
+    val at = inFirstBar + maxOf(m, 0.0) * p
+    // ClubCraft's only cap: 40 % of the song. The drums are measured on the whole song here, not
+    // guessed from its first 20 s, so [MAX_MIX_IN_MS] (an intro-end sanity cap) does not apply.
+    return if (at > incoming.durationMs * 0.4) inFirstBar else at
   }
 
   /** Bass swap at [Plan.bassSwapAt], within a beat: one bassline at a time, never none. */
