@@ -125,6 +125,9 @@ object BeatAnalyzer {
   /** How far before the stated duration a tail window may stop and still count as reaching it. */
   private const val TAIL_END_SLACK_MS = 2_500L
 
+  /** How long a decode waits for output when it has no input to give: short, the codec is busy. */
+  private const val OUTPUT_WAIT_US = 2_000L
+
   /** Silence threshold, about -50 dBFS RMS. */
   private const val SILENCE_RMS = 0.0032f
 
@@ -358,24 +361,70 @@ object BeatAnalyzer {
         }
       }
 
-      // The start first: some files cannot seek back to their beginning once read further on.
-      val head = if (wantHead && durationUs > HEAD_WINDOW_US) window(0L, HEAD_WINDOW_US) else null
-      val middle =
-        if (wantMiddle) window(max(0L, durationUs / 2 - WINDOW_US / 2), WINDOW_US) else null
-      if (wantMiddle && middle == null) return null
-      // Only a tail that reaches the real end tells where the song ends: in a file cut short the
-      // data runs out mid-song, which would read as the song's last sound.
-      val tail =
-        if (wantTail && durationUs > TAIL_WINDOW_US) {
-          window(durationUs - TAIL_WINDOW_US, TAIL_WINDOW_US)?.takeIf { (pcm, startMs) ->
-            val reaches = startMs + pcm.durationMs >= durationUs / 1000 - TAIL_END_SLACK_MS
-            if (!reaches) notes += "tail ${startMs}..${startMs + pcm.durationMs} ms stops before the end ${durationUs / 1000}: ignored"
-            reaches
-          } ?: run {
-            if (notes.none { it.startsWith("tail") }) notes += "tail not readable"
-            null
+      // A whole analysis decodes the song once: its windows are cut from that decode as it goes, and
+      // its sections measured on it (WindowCollector). Before, the windows were decoded one by one
+      // first, then the whole song for the sections: on the phone the windows were a median 4.6 s
+      // (up to 15 s) of a 26 s analysis, the whole-song decode 14 s (up to 48 s).
+      val single = wantHead && wantMiddle && wantTail
+      var wholeFeatures: SongStructure.Features? = null
+      var wholeOk = false
+      var chunkNs = 0L
+      var chunks = 0
+      var decodeNote = ""
+      val head: Pair<MonoPcm, Long>?
+      val middle: Pair<MonoPcm, Long>?
+      val tail: Pair<MonoPcm, Long>?
+      if (single) {
+        val collect = WindowCollector(durationUs / 1000, HEAD_WINDOW_US / 1000, WINDOW_US / 1000, TAIL_WINDOW_US / 1000)
+        wholeOk =
+          decodeEach(extractor, format, shouldCancel) { mono, rate, ptsUs ->
+            val t0 = System.nanoTime()
+            collect.add(mono, rate, ptsUs)
+            (wholeFeatures ?: SongStructure.Features(rate).also { wholeFeatures = it }).add(mono)
+            chunkNs += System.nanoTime() - t0
+            chunks++
           }
-        } else null
+        if (shouldCancel()) return null
+        // Where the time goes on the phone: the codec, or the measuring done on what it gives.
+        decodeNote = "decoded %.0f s in %d buffers, %.1f s of it measuring; clock end %d ms".format(
+          collect.decodedMs / 1000.0, chunks, chunkNs / 1e9, collect.endedAtMs)
+        head = if (durationUs > HEAD_WINDOW_US) collect.head()?.let { it to 0L } else null
+        middle = collect.middle()
+        if (middle == null) {
+          notes += "decode stopped at ${collect.decodedMs} ms, before the middle"
+          return null
+        }
+        tail =
+          if (durationUs > TAIL_WINDOW_US) {
+            collect.tail()?.takeIf { (pcm, startMs) ->
+              val reaches = startMs + pcm.durationMs >= durationUs / 1000 - TAIL_END_SLACK_MS
+              if (!reaches) notes += "decode stopped at ${collect.decodedMs} ms, before the end ${durationUs / 1000}: no tail"
+              reaches
+            } ?: run {
+              if (notes.none { it.startsWith("decode stopped") }) notes += "tail not readable"
+              null
+            }
+          } else null
+      } else {
+          // The start first: some files cannot seek back to their beginning once read further on.
+          head = if (wantHead && durationUs > HEAD_WINDOW_US) window(0L, HEAD_WINDOW_US) else null
+          middle =
+            if (wantMiddle) window(max(0L, durationUs / 2 - WINDOW_US / 2), WINDOW_US) else null
+          if (wantMiddle && middle == null) return null
+          // Only a tail that reaches the real end tells where the song ends: in a file cut short the
+          // data runs out mid-song, which would read as the song's last sound.
+          tail =
+            if (wantTail && durationUs > TAIL_WINDOW_US) {
+              window(durationUs - TAIL_WINDOW_US, TAIL_WINDOW_US)?.takeIf { (pcm, startMs) ->
+                val reaches = startMs + pcm.durationMs >= durationUs / 1000 - TAIL_END_SLACK_MS
+                if (!reaches) notes += "tail ${startMs}..${startMs + pcm.durationMs} ms stops before the end ${durationUs / 1000}: ignored"
+                reaches
+              } ?: run {
+                if (notes.none { it.startsWith("tail") }) notes += "tail not readable"
+                null
+              }
+            } else null
+      }
       if (shouldCancel()) return null
       val beatsStart = System.nanoTime()
 
@@ -395,32 +444,23 @@ object BeatAnalyzer {
         ) ?: return null
       val sectionsStart = System.nanoTime()
       fun timing(sectionsToo: Boolean) =
-        "windows %.1f s, beats %.1f s".format((beatsStart - decodeStart) / 1e9, (sectionsStart - beatsStart) / 1e9) +
+        (if (single) "decode %.1f s, beats %.1f s" else "windows %.1f s, beats %.1f s").format((beatsStart - decodeStart) / 1e9, (sectionsStart - beatsStart) / 1e9) +
           if (sectionsToo) ", sections %.1f s".format((System.nanoTime() - sectionsStart) / 1e9) else ""
-      // The whole song once more, only its loudness per band: its sections, on the grid just found.
-      if (!(wantHead && wantMiddle && wantTail) || tail == null || result.bpm <= 0f) return result
+      // Its sections, from the loudness per band measured in the same decode, on the grid just found.
+      if (!single || tail == null || result.bpm <= 0f) return result
       val sections =
-        runCatching {
-            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-            // As in window(): a WebM without a seek index reports no time at its own start. The
-            // file begins there, so read it; a file that really cannot be read gives no features.
-            if (extractor.sampleTime > 1_000_000L) return@runCatching null
-            var features: SongStructure.Features? = null
-            val ok =
-              decodeEach(extractor, format, shouldCancel) { mono, rate ->
-                (features ?: SongStructure.Features(rate).also { features = it }).add(mono)
-              }
-            val f = features
-            if (!ok || f == null) return@runCatching null
-            val anchor = (result.headAnchorMs ?: result.downbeatOffsetMs ?: result.firstBeatOffsetMs).toDouble()
-            val secs = SongStructure.analyze(f, result.bpm, anchor, durationUs / 1000)
-            // The verses and choruses too, from the sound: the loudness cannot tell them apart in rap.
-            val parts = runCatching { SongStructure.parts(f, result.bpm, anchor, durationUs / 1000) }.getOrNull()
-            if (secs == null && parts == null) null else SongStructure.encode(secs.orEmpty(), parts)
-          }
-          .onFailure { Timber.tag(TAG).d("Sections not measured (%s)", it.message) }
-          .getOrNull()
-      return result.copy(sections = sections, phaseNote = listOf(result.phaseNote, timing(true)).filter { it.isNotBlank() }.joinToString("; "))
+        if (single) {
+          runCatching {
+              val f = wholeFeatures?.takeIf { wholeOk } ?: return@runCatching null
+              val anchor = (result.headAnchorMs ?: result.downbeatOffsetMs ?: result.firstBeatOffsetMs).toDouble()
+              val secs = SongStructure.analyze(f, result.bpm, anchor, durationUs / 1000)
+              val parts = runCatching { SongStructure.parts(f, result.bpm, anchor, durationUs / 1000) }.getOrNull()
+              if (secs == null && parts == null) null else SongStructure.encode(secs.orEmpty(), parts)
+            }
+            .onFailure { Timber.tag(TAG).d("Sections not measured (%s)", it.message) }
+            .getOrNull()
+        } else null
+      return result.copy(sections = sections, phaseNote = listOf(result.phaseNote, timing(true), decodeNote).filter { it.isNotBlank() }.joinToString("; "))
     } catch (e: Exception) {
       Timber.tag(TAG).w(e, "Beat analysis failed")
       return null
@@ -901,7 +941,7 @@ object BeatAnalyzer {
     extractor: MediaExtractor,
     format: MediaFormat,
     shouldCancel: () -> Boolean,
-    onChunk: (FloatArray, Int) -> Unit,
+    onChunk: (FloatArray, Int, Long) -> Unit,
   ): Boolean {
     val mime = format.getString(MediaFormat.KEY_MIME) ?: return false
     val codec = MediaCodec.createDecoderByType(mime)
@@ -910,28 +950,38 @@ object BeatAnalyzer {
       codec.start()
       var inputDone = false
       val info = MediaCodec.BufferInfo()
+      var channels = 0
+      var rate = 0
       while (true) {
         if (shouldCancel()) return false
-        if (!inputDone) {
-          val inIndex = codec.dequeueInputBuffer(10_000)
-          if (inIndex >= 0) {
-            val buffer = codec.getInputBuffer(inIndex)!!
-            val size = extractor.readSampleData(buffer, 0)
-            if (size < 0) {
-              codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-              inputDone = true
-            } else {
-              codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
-              extractor.advance()
-            }
+        // Every free input buffer filled at once, without waiting; the output waited for only when
+        // there was nothing to feed. Before: one packet a turn, then up to 10 ms waiting for output.
+        // Whether that wait is what made 200 s of song take 14-48 s on the phone is not measured:
+        // the analysis log now says how many buffers came and how long measuring them took.
+        var fed = false
+        while (!inputDone) {
+          val inIndex = codec.dequeueInputBuffer(0)
+          if (inIndex < 0) break
+          val buffer = codec.getInputBuffer(inIndex)!!
+          val size = extractor.readSampleData(buffer, 0)
+          if (size < 0) {
+            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            inputDone = true
+          } else {
+            codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
+            extractor.advance()
           }
+          fed = true
         }
-        val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+        val outIndex = codec.dequeueOutputBuffer(info, if (fed) 0L else OUTPUT_WAIT_US)
+        if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) channels = 0
         if (outIndex >= 0) {
           if (info.size > 0) {
-            val outFormat = codec.outputFormat
-            val channels = outFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            val rate = outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            if (channels == 0) {
+              val outFormat = codec.outputFormat
+              channels = outFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+              rate = outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            }
             val buf = codec.getOutputBuffer(outIndex)!!
             buf.position(info.offset)
             buf.limit(info.offset + info.size)
@@ -944,7 +994,7 @@ object BeatAnalyzer {
               for (c in 0 until channels) acc += shorts.get(f * channels + c) / 32768f
               mono[f] = acc / channels
             }
-            onChunk(mono, rate)
+            onChunk(mono, rate, info.presentationTimeUs)
           }
           val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
           codec.releaseOutputBuffer(outIndex, false)
@@ -983,22 +1033,27 @@ object BeatAnalyzer {
 
       while (!outputDone && decodedUs < maxDurationUs) {
         if (shouldCancel()) return null
-        if (!inputDone) {
-          val inIndex = codec.dequeueInputBuffer(10_000)
-          if (inIndex >= 0) {
-            val buffer = codec.getInputBuffer(inIndex)!!
-            val size = extractor.readSampleData(buffer, 0)
-            if (size < 0) {
-              codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-              inputDone = true
-            } else {
-              codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
-              extractor.advance()
-            }
+        // Every free input buffer filled at once, without waiting; the output waited for only when
+        // there was nothing to feed. Before: one packet a turn, then up to 10 ms waiting for output.
+        // Whether that wait is what made 200 s of song take 14-48 s on the phone is not measured:
+        // the analysis log now says how many buffers came and how long measuring them took.
+        var fed = false
+        while (!inputDone) {
+          val inIndex = codec.dequeueInputBuffer(0)
+          if (inIndex < 0) break
+          val buffer = codec.getInputBuffer(inIndex)!!
+          val size = extractor.readSampleData(buffer, 0)
+          if (size < 0) {
+            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            inputDone = true
+          } else {
+            codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
+            extractor.advance()
           }
+          fed = true
         }
 
-        val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+        val outIndex = codec.dequeueOutputBuffer(info, if (fed) 0L else OUTPUT_WAIT_US)
         if (outIndex >= 0) {
           if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
           if (info.size > 0) {

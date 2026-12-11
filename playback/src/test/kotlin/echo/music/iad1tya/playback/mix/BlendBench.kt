@@ -564,7 +564,16 @@ class BlendBench {
   private fun sectionsOf(x: FloatArray, r: BeatAnalyzer.Result): Pair<List<SongStructure.Section>?, List<SongStructure.Part>?> {
     val feat = SongStructure.Features(rate)
     val frames = x.size / 2
-    feat.add(FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 })
+    val t0 = System.nanoTime()
+    // In blocks, as the phone's decoder hands them over.
+    val mono = FloatArray(frames) { (x[it * 2] + x[it * 2 + 1]) / 2 }
+    var at = 0
+    while (at < frames) {
+      val n = minOf(4_096, frames - at)
+      feat.add(mono.copyOfRange(at, at + n))
+      at += n
+    }
+    println("section features: %.2f s for %.0f s of audio".format((System.nanoTime() - t0) / 1e9, frames / rate.toDouble()))
     val anchor = (r.headAnchorMs ?: r.downbeatOffsetMs ?: r.firstBeatOffsetMs).toDouble()
     return SongStructure.analyze(feat, r.bpm, anchor, frames * 1000L / rate) to
       SongStructure.parts(feat, r.bpm, anchor, frames * 1000L / rate)
