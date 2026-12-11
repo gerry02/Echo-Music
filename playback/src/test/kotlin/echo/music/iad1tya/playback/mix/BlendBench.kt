@@ -618,8 +618,13 @@ class BlendBench {
     val middle = mono(durationMs / 2 - 9_000, 18_000)
     val head = mono(0, 20_000)
     val tail = mono(durationMs - 30_000, 30_000)
+    val voiceHead = mono(0, BeatAnalyzer.VOICE_HEAD_MS)
+    val voiceTail = mono(durationMs - BeatAnalyzer.VOICE_TAIL_MS, BeatAnalyzer.VOICE_TAIL_MS)
     return BeatAnalyzer.analyzePcm(
       BeatAnalyzer.Windows(
+        voiceHead = voiceHead.first,
+        voiceTail = voiceTail.first,
+        voiceTailStartMs = voiceTail.second,
         durationMs = durationMs,
         middle = middle.first,
         middleStartMs = middle.second,

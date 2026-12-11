@@ -64,6 +64,28 @@ class WindowCollectorTest {
   }
 
   @Test
+  fun theVoiceWindowsAreLongerAndAtAboutSixteenKilohertz() {
+    val r = 48_000
+    val c = WindowCollector(durationMs = 200_000, headMs = 20_000, middleMs = 18_000, tailMs = 30_000, voiceHeadMs = 45_000, voiceTailMs = 90_000)
+    var at = 0
+    val frames = 200 * r
+    while (at < frames) {
+      val n = minOf(4_800, frames - at)
+      c.add(FloatArray(n) { ((at + it) / r).toFloat() }, r) // each sample: the second it plays in
+      at += n
+    }
+    val head = c.voiceHead()!!
+    assertEquals(16_000, head.sampleRate)
+    assertEquals(45 * 16_000, head.samples.size)
+    assertEquals(44f, head.samples.last())
+    val (tail, start) = c.voiceTail()!!
+    assertEquals(90 * 16_000, tail.samples.size)
+    assertEquals(110_000L, start)
+    assertEquals(110f, tail.samples[0])
+    assertEquals(199f, tail.samples.last())
+  }
+
+  @Test
   fun nothingDecodedGivesNothing() {
     val c = WindowCollector(durationMs = 200_000, headMs = 20_000, middleMs = 18_000, tailMs = 30_000)
     assertNull(c.head())

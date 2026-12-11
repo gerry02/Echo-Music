@@ -32,9 +32,10 @@ object BeatAnalyzer {
    * the blend threshold). 11: the sections carry the song's parts (verses, choruses) from its
    * sound, which a rap song needs to be left between two of them. 12: the sections are labelled
    * the way ClubCraft labels them (a drop needs the drums, the bass and 85 % of the loudest part;
-   * build-ups before drops; the outro is what follows the last drop with less in it).
+   * build-ups before drops; the outro is what follows the last drop with less in it). 13: the voice
+   * is looked for over the first 60 s and the last 90 s, where blends now start and end.
    */
-  const val VERSION = 12
+  const val VERSION = 13
 
   /**
    * The version of a grid found by Beat This! — the analysis the PC bench mixes on. A grid from the
@@ -89,6 +90,14 @@ object BeatAnalyzer {
     val headStartMs: Long = 0L,
     val tail: MonoPcm? = null,
     val tailStartMs: Long = 0L,
+    /**
+     * Longer windows the voice is looked for in (the first [VOICE_HEAD_MS], the last
+     * [VOICE_TAIL_MS]): the blends now start up to 160 beats before the end and the next song up
+     * to 40 % in, past what the 20 s and 30 s windows heard. [head] and [tail] when not given.
+     */
+    val voiceHead: MonoPcm? = null,
+    val voiceTail: MonoPcm? = null,
+    val voiceTailStartMs: Long = 0L,
     /** What went wrong reading the windows, for the log. */
     val note: String = "",
   )
@@ -101,6 +110,10 @@ object BeatAnalyzer {
   /** Windows where the mixes happen. */
   private const val HEAD_WINDOW_US = 20_000_000L
   private const val TAIL_WINDOW_US = 30_000_000L
+
+  /** How far from the start and the end a voice is looked for (see [Windows.voiceHead]). */
+  const val VOICE_HEAD_MS = 60_000L
+  const val VOICE_TAIL_MS = 90_000L
 
   /** Canonical BPM range; octave-fold estimates into it (61.9 -> 123.8, 160 -> 80...). */
   private const val MIN_CANONICAL_BPM = 70f
@@ -376,8 +389,10 @@ object BeatAnalyzer {
       val head: Pair<MonoPcm, Long>?
       val middle: Pair<MonoPcm, Long>?
       val tail: Pair<MonoPcm, Long>?
+      var voiceHead: MonoPcm? = null
+      var voiceTail: Pair<MonoPcm, Long>? = null
       if (single) {
-        val collect = WindowCollector(durationUs / 1000, HEAD_WINDOW_US / 1000, WINDOW_US / 1000, TAIL_WINDOW_US / 1000)
+        val collect = WindowCollector(durationUs / 1000, HEAD_WINDOW_US / 1000, WINDOW_US / 1000, TAIL_WINDOW_US / 1000, VOICE_HEAD_MS, VOICE_TAIL_MS)
         wholeOk =
           decodeEach(extractor, format, shouldCancel) { mono, rate, ptsUs ->
             val t0 = System.nanoTime()
@@ -391,6 +406,9 @@ object BeatAnalyzer {
         decodeNote = "decoded %.0f s in %d buffers, %.1f s of it measuring; clock end %d ms".format(
           collect.decodedMs / 1000.0, chunks, chunkNs / 1e9, collect.endedAtMs)
         head = if (durationUs > HEAD_WINDOW_US) collect.head()?.let { it to 0L } else null
+        voiceHead = collect.voiceHead()
+        // Only an end that reaches the song's end says where its last line is, as for the tail.
+        voiceTail = collect.voiceTail()?.takeIf { (pcm, startMs) -> startMs + pcm.durationMs >= durationUs / 1000 - TAIL_END_SLACK_MS }
         middle = collect.middle()
         if (middle == null) {
           notes += "decode stopped at ${collect.decodedMs} ms, before the middle"
@@ -440,6 +458,9 @@ object BeatAnalyzer {
             headStartMs = head?.second ?: 0L,
             tail = tail?.first,
             tailStartMs = tail?.second ?: 0L,
+            voiceHead = voiceHead,
+            voiceTail = voiceTail?.first,
+            voiceTailStartMs = voiceTail?.second ?: 0L,
             note = notes.joinToString("; "),
           ),
           knownBpm,
@@ -678,22 +699,24 @@ object BeatAnalyzer {
     val lastSound = windows.tail?.let { lastSoundMs(it, windows.tailStartMs) }
     // Voices at the start and the end: none in a window means before (or after) it.
     val detector = vocals
+    val voiceHeadStart = if (windows.voiceHead != null) 0L else windows.headStartMs
     val firstVocal =
-      windows.head?.let { head ->
+      (windows.voiceHead ?: windows.head)?.let { head ->
         detector?.let { d ->
           runCatching { d.vocals(head) }.getOrNull()?.let { v ->
             // A shout or a sample in the intro is not the first line: one of 1.5 s at least.
-            v.firstOrNull { it.last - it.first >= 1_500 }?.first?.plus(windows.headStartMs)
-              ?: (windows.headStartMs + head.durationMs)
+            v.firstOrNull { it.last - it.first >= 1_500 }?.first?.plus(voiceHeadStart)
+              ?: (voiceHeadStart + head.durationMs)
           }
         }
       }
+    val voiceTailStart = if (windows.voiceTail != null) windows.voiceTailStartMs else windows.tailStartMs
     val lastVocal =
-      windows.tail?.let { tail ->
+      (windows.voiceTail ?: windows.tail)?.let { tail ->
         detector?.let { d ->
           runCatching { d.vocals(tail) }.getOrNull()?.let { v ->
             // Like the first line: a shout or a sample of a second (a techno vocal chop) is not a verse.
-            v.lastOrNull { it.last - it.first >= 1_500 }?.last?.plus(windows.tailStartMs) ?: windows.tailStartMs
+            v.lastOrNull { it.last - it.first >= 1_500 }?.last?.plus(voiceTailStart) ?: voiceTailStart
           }
         }
       }

@@ -1,5 +1,6 @@
 package echo.music.iad1tya.playback.crossfade
 
+import echo.music.iad1tya.playback.audio.BeatAnalyzer
 import echo.music.iad1tya.playback.audio.SongStructure
 import kotlin.math.PI
 import kotlin.math.abs
@@ -1236,8 +1237,9 @@ object AutomixPlanner {
     val blend = beats * p
     val swapOut = trigger + blend / 2
     // One voice at a time: the outgoing song's last line before the swap, the next one's first after it.
-    // No line in the analysed tail reads as a last line at the window's start: no voice there at all.
-    val outLine = out.lastVocalMs?.takeIf { it > out.durationMs - TAIL_WINDOW_MS + 1_000 }
+    // No line in the analysed end reads as a last line at the window's start: no voice there at all.
+    // The voice is looked for over the last 90 s: all of where the blend can start.
+    val outLine = out.lastVocalMs?.takeIf { it > out.durationMs - BeatAnalyzer.VOICE_TAIL_MS + 1_000 }
     // Two voices over each other only if both sing in the blend: a voice on one side over the other's
     // instrumental is just a song with a vocal.
     val outSings = outLine?.let { it > trigger + p } == true
@@ -1275,7 +1277,7 @@ object AutomixPlanner {
     val line = Math.floor(rel / 32 + 1e-6) * 32
     var m = if (rel - line <= 8 + 1e-6) line else line + 32
     // A first line only where one was heard: "none in the window" is stored as the window's end.
-    val firstLine = incoming.firstVocalMs?.takeIf { it < HEAD_WINDOW_MS - 1_000 }?.toDouble() ?: Double.MAX_VALUE
+    val firstLine = incoming.firstVocalMs?.takeIf { it < BeatAnalyzer.VOICE_HEAD_MS - 1_000 }?.toDouble() ?: Double.MAX_VALUE
     val limit = (minOf(firstPeak, firstLine) - inFirstBar) / p - 32
     if (m > limit) m = Math.floor(maxOf(limit, 0.0) / 32) * 32
     val at = inFirstBar + maxOf(m, 0.0) * p
