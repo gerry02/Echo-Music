@@ -783,6 +783,16 @@ fun PlayerSettings(
               onClick = { onAutomixDebugOverlayChange(!automixDebugOverlay) },
             ),
           )
+          // The mix's diagnostic log (plans, underruns, audio outputs, Android Auto, charger),
+          // shared as a text file: what a car test leaves behind when logcat has lost it.
+          add(
+            Material3SettingsItem(
+              icon = painterResource(R.drawable.bug_report),
+              title = { Text("Export Mix log") },
+              description = { Text("Share the Mix diagnostic log as a text file") },
+              onClick = { echo.music.iad1tya.playback.MixLogExport.share(context) },
+            ),
+          )
           // Smart Crossmix: the style and length of every Mix transition. Auto lets the Mix choose
           // (beat-matched, phrase-aligned); any other style is rendered as chosen by the same engine.
           run {

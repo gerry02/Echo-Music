@@ -953,6 +953,7 @@ object BeatAnalyzer {
       }
     } catch (e: Exception) {
       Timber.tag(TAG).d("Whole-song decode stopped (%s)", e.message)
+      echo.music.iad1tya.playback.mix.MixDiagLog.log("codec", "analysis decode stopped: ${echo.music.iad1tya.playback.mix.MixDiagLog.codecText(e)}")
       return false
     } finally {
       try {
@@ -1024,6 +1025,7 @@ object BeatAnalyzer {
       }
     } catch (e: Exception) {
       Timber.tag(TAG).d("Decode stopped (%s)", e.message)
+      echo.music.iad1tya.playback.mix.MixDiagLog.log("codec", "analysis decode stopped: ${echo.music.iad1tya.playback.mix.MixDiagLog.codecText(e)}")
       if (out.isEmpty()) return null
     } finally {
       try {

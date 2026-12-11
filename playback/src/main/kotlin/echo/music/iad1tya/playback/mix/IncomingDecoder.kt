@@ -270,6 +270,7 @@ class IncomingDecoder(
     } catch (e: Exception) {
       failed = e.message ?: e.javaClass.simpleName
       Timber.tag("Automix").w(e, "Next song decode failed")
+      MixDiagLog.log("codec", "mix decode failed: ${MixDiagLog.codecText(e)}")
     } finally {
       runCatching { codec?.stop() }
       runCatching { codec?.release() }

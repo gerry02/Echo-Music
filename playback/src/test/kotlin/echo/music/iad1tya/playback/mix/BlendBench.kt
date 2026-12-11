@@ -32,9 +32,14 @@ class BlendBench {
   @Test
   fun bench() {
     val dirs = System.getProperty("mix.dir")?.split(';')?.filter { it.isNotBlank() }
-    assumeTrue("set -Pmix.dir to run the blend bench", !dirs.isNullOrEmpty())
+    // -Pmix.pair="A;B": one pair, each a file or a YouTube id (fetched with yt-dlp into
+    // mixbench-out/pairs-cache), rendered to WAV: a pair that sounded bad, heard before an APK.
+    val pairArg = System.getProperty("mix.pair")?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
+    assumeTrue("set -Pmix.dir or -Pmix.pair to run the blend bench", !dirs.isNullOrEmpty() || pairArg?.size == 2)
+    // -Pmix.classify=true: what the planner decides for each pair (no render).
+    if (System.getProperty("mix.classify") == "true" && !dirs.isNullOrEmpty()) return classify(dirs)
     val maxPairs = System.getProperty("mix.pairs")?.toIntOrNull() ?: 40
-    val wav = System.getProperty("mix.wav") == "true"
+    val wav = System.getProperty("mix.wav") == "true" || pairArg != null
     val outDir = File("C:/Users/Nicola Gerosa/Desktop/echomusic/mixbench-out/blend").apply { mkdirs() }
     val report = StringBuilder()
     fun log(s: String) {
@@ -43,7 +48,7 @@ class BlendBench {
       File(outDir, "report.txt").writeText(report.toString())
     }
     val exts = setOf("mp3", "flac", "m4a", "opus", "webm", "ogg", "wav")
-    val perDir = (maxPairs + dirs!!.size - 1) / dirs.size
+    val perDir = dirs?.let { (maxPairs + it.size - 1) / it.size } ?: 1
     // Pairs a DJ would beat-match: of the first songs of each folder, those whose tempos are within
     // 3 % (or double/half), closest first, each song used once.
     val scan = System.getProperty("mix.scan")?.toIntOrNull() ?: 14
@@ -51,11 +56,12 @@ class BlendBench {
     val chain = System.getProperty("mix.chain") == "true"
     BlendRenderer.benchKeepClosest = System.getProperty("mix.force") == "true"
     val pairs =
-      if (chain) dirs.flatMap { d ->
+      if (pairArg != null) listOf(songFile(pairArg[0]) to songFile(pairArg[1]))
+      else if (chain) dirs!!.flatMap { d ->
         val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name } ?: emptyList()
         files.zipWithNext()
       }.take(maxPairs) else
-      dirs.flatMap { d ->
+      dirs!!.flatMap { d ->
         val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name }?.take(scan) ?: emptyList()
         val bpm = files.mapNotNull { f -> runCatching { analyze(decode(f.path))?.bpm }.getOrNull()?.let { f to it.toDouble() } }
         val cands =
@@ -337,6 +343,86 @@ class BlendBench {
     val m = MonoPcm(FloatArray(to - from) { (x[(from + it) * 2] + x[(from + it) * 2 + 1]) / 2 }, rate)
     val off = from * 1000L / rate
     return silero.vocals(m).joinToString(" ") { "%.2f-%.2f".format((off + it.first) / 1000.0, (off + it.last) / 1000.0) }.ifEmpty { "none" }
+  }
+
+  /** A file as given, or a YouTube id fetched once with yt-dlp (the bench's venv) into a cache. */
+  private fun songFile(arg: String): File {
+    val f = File(arg)
+    if (f.exists()) return f
+    require(Regex("[A-Za-z0-9_-]{11}").matches(arg)) { "$arg: neither a file nor a YouTube id" }
+    val cache = File("C:/Users/Nicola Gerosa/Desktop/echomusic/mixbench-out/pairs-cache").apply { mkdirs() }
+    cache.listFiles { c -> c.name.startsWith("$arg.") }?.firstOrNull()?.let { return it }
+    val ytdlp = File("C:/Users/Nicola Gerosa/Desktop/echomusic/build-env/ytdlp-venv/Scripts/yt-dlp.exe")
+    val proc = ProcessBuilder(ytdlp.path, "--no-warnings", "-q", "-f", "bestaudio", "-o", File(cache, "$arg.%(ext)s").path, "https://www.youtube.com/watch?v=$arg")
+      .redirectErrorStream(true).start()
+    val out = proc.inputStream.bufferedReader().readText()
+    check(proc.waitFor() == 0) { "yt-dlp could not fetch $arg: $out" }
+    return cache.listFiles { c -> c.name.startsWith("$arg.") }!!.first()
+  }
+
+  /**
+   * For the songs of each folder in name order (a queue), what the current planner decides for each
+   * pair and why: its style and reason, both songs' tempo, grid confidence, dance and sung flags,
+   * first and last voice, and the voice around the landing. The family (A sung/rap, B dance, C
+   * fade) is this bench's reading of the style, not the planner's: the planner has no families yet.
+   * Report: mixbench-out/blend/classify.txt.
+   */
+  private fun classify(dirs: List<String>) {
+    val out = File("C:/Users/Nicola Gerosa/Desktop/echomusic/mixbench-out/blend").apply { mkdirs() }
+    val report = StringBuilder()
+    fun log(s: String) {
+      println(s)
+      report.appendLine(s)
+      File(out, "classify.txt").writeText(report.toString())
+    }
+    val exts = setOf("mp3", "flac", "m4a", "opus", "webm", "ogg", "wav")
+    class Song(val name: String, val pcm: FloatArray, val ms: Long, val track: AutomixPlanner.Track)
+    val cache = HashMap<File, Song?>()
+    fun song(f: File): Song? = cache.getOrPut(f) {
+      runCatching {
+        val x = decode(f.path)
+        val ms = x.size / 2 * 1000L / rate
+        val r = analyze(x) ?: return@runCatching null
+        Song(f.nameWithoutExtension.take(40), x, ms, track(r, ms, sectionsOf(x, r)))
+      }.getOrNull()
+    }
+    fun desc(s: Song): String {
+      val t = s.track
+      return "%.1f bpm conf %.2f%s, dance %s, sung %s (voice %s..%s of %.0f s)".format(
+        t.bpm, t.confidence, if (t.hasBeat) "" else " (no beat)", t.dance, t.sung,
+        t.firstVocalMs?.let { "%.0f".format(it / 1000.0) } ?: "-", t.lastVocalMs?.let { "%.0f".format(it / 1000.0) } ?: "-", s.ms / 1000.0,
+      )
+    }
+    for (d in dirs) {
+      val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name } ?: continue
+      log("== $d: ${files.size} songs")
+      for ((fa, fb) in files.zipWithNext()) {
+        val a = song(fa)
+        val b = song(fb)
+        if (a == null || b == null) {
+          log("${fa.name} -> ${fb.name}: analysis failed")
+          continue
+        }
+        val plan = AutomixPlanner.plan(a.track, b.track, positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
+        val gap = abs(AutomixPlanner.foldRatio(a.track.bpm / b.track.bpm) - 1f) * 100
+        val family = when {
+          plan == null -> "C"
+          plan.style == AutomixPlanner.Style.BEAT_MATCH || plan.style == AutomixPlanner.Style.LOOP_ROLL -> "B"
+          plan.style == AutomixPlanner.Style.ECHO_OUT && a.track.sung -> "A"
+          else -> "C"
+        }
+        log("${a.name} -> ${b.name}: family $family, ${plan?.style ?: "no plan"} '${plan?.reason ?: "-"}', tempo gap %.1f %%".format(gap))
+        log("      out: ${desc(a)}")
+        log("      in:  ${desc(b)}")
+        if (plan != null) {
+          val at = if (plan.dropOnCue) 1f else plan.bassSwapAt
+          val landOut = (plan.triggerMs + at * plan.overlapMs).toLong()
+          val landIn = (plan.incomingStartMs + at * plan.overlapMs * plan.incomingSpeed).toLong()
+          log("      lands out %.1f s (voice near: %s), in %.1f s (voice near: %s)".format(
+            landOut / 1000.0, voiceNear(a.pcm, landOut), landIn / 1000.0, voiceNear(b.pcm, landIn)))
+        }
+      }
+    }
   }
 
   private fun slice(x: FloatArray, fromMs: Long, lenMs: Long): FloatArray {

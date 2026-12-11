@@ -454,7 +454,74 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
    */
   private fun automixLog(message: String) {
     android.util.Log.i("Automix", message)
+    echo.music.iad1tya.playback.mix.MixDiagLog.log("mix", message)
   }
+
+  private fun diagLog(tag: String, message: String) = echo.music.iad1tya.playback.mix.MixDiagLog.log(tag, message)
+
+  /**
+   * What the mix's diagnostic log needs to hear from each player: underruns, audio tracks lost and
+   * made again, decoders taken back, errors, focus and suppression. Logs only; changes nothing.
+   */
+  private val diagAnalytics =
+    object : AnalyticsListener {
+      override fun onAudioUnderrun(eventTime: AnalyticsListener.EventTime, bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) =
+        diagLog("audio", "underrun: buffer ${bufferSizeMs} ms, ${elapsedSinceLastFeedMs} ms since last feed")
+
+      override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) =
+        diagLog("audio", "sink error: ${audioSinkError.javaClass.simpleName}: ${audioSinkError.message}")
+
+      override fun onAudioCodecError(eventTime: AnalyticsListener.EventTime, audioCodecError: Exception) =
+        diagLog("audio", "codec error: ${codecErrorText(audioCodecError)}")
+
+      override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig) =
+        diagLog("audio", "track made: ${audioTrackConfig.sampleRate} Hz, encoding ${audioTrackConfig.encoding}, buffer ${audioTrackConfig.bufferSize} B, offload ${audioTrackConfig.offload}")
+
+      override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig) =
+        diagLog("audio", "track released")
+
+      override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: androidx.media3.common.PlaybackException) =
+        diagLog("player", "error ${error.errorCodeName}: ${error.cause?.let { codecErrorText(it) } ?: error.message}")
+
+      override fun onPlayWhenReadyChanged(eventTime: AnalyticsListener.EventTime, playWhenReady: Boolean, reason: Int) =
+        diagLog("player", "playWhenReady $playWhenReady (reason $reason)")
+
+      override fun onPlaybackSuppressionReasonChanged(eventTime: AnalyticsListener.EventTime, playbackSuppressionReason: Int) =
+        diagLog("player", "suppression reason $playbackSuppressionReason")
+    }
+
+  /** A codec error with what Android says of it (a decoder taken back by the resource manager is recoverable/transient). */
+  private fun codecErrorText(e: Throwable): String {
+    val ce = generateSequence(e) { it.cause }.filterIsInstance<android.media.MediaCodec.CodecException>().firstOrNull()
+    return "${e.javaClass.simpleName}: ${e.message}" +
+      (ce?.let { " [CodecException ${it.errorCode}, transient ${it.isTransient}, recoverable ${it.isRecoverable}: ${it.diagnosticInfo}]" } ?: "")
+  }
+
+  private val diagReceiver =
+    object : android.content.BroadcastReceiver() {
+      override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+          Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED -> {
+            val plug =
+              registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                ?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1)
+            val kind = when (plug) {
+              android.os.BatteryManager.BATTERY_PLUGGED_AC -> "AC"
+              android.os.BatteryManager.BATTERY_PLUGGED_USB -> "USB"
+              android.os.BatteryManager.BATTERY_PLUGGED_WIRELESS -> "wireless"
+              0 -> "none"
+              else -> "$plug"
+            }
+            diagLog("power", "${if (intent.action == Intent.ACTION_POWER_CONNECTED) "charger plugged" else "charger unplugged"} (plug: $kind)")
+          }
+          AudioManager.ACTION_AUDIO_BECOMING_NOISY -> diagLog("route", "audio becoming noisy")
+          android.app.UiModeManager.ACTION_ENTER_CAR_MODE -> diagLog("car", "car mode on")
+          android.app.UiModeManager.ACTION_EXIT_CAR_MODE -> diagLog("car", "car mode off")
+        }
+      }
+    }
+
+  private fun deviceText(d: AudioDeviceInfo) = "${d.productName} (type ${d.type}${if (d.isSink) ", out" else ", in"})"
 
   /** Songs analyzed again once this session because their end was never measured. */
   private val tailRetried =
@@ -1074,8 +1141,14 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
 
   private val audioDeviceCallback =
     object : AudioDeviceCallback() {
+      override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+        super.onAudioDevicesRemoved(removedDevices)
+        removedDevices?.filter { it.isSink }?.forEach { diagLog("route", "output removed: ${deviceText(it)}") }
+      }
+
       override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
         super.onAudioDevicesAdded(addedDevices)
+        addedDevices?.filter { it.isSink }?.forEach { diagLog("route", "output added: ${deviceText(it)}") }
         val hasBluetooth =
           addedDevices?.any {
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
@@ -1111,6 +1184,20 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   override fun onCreate() {
     super.onCreate()
     isRunning = true
+    echo.music.iad1tya.playback.mix.MixDiagLog.init(java.io.File(filesDir, "mixlog"))
+    diagLog("service", "created")
+    runCatching {
+      registerReceiver(
+        diagReceiver,
+        android.content.IntentFilter().apply {
+          addAction(Intent.ACTION_POWER_CONNECTED)
+          addAction(Intent.ACTION_POWER_DISCONNECTED)
+          addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+          addAction(android.app.UiModeManager.ACTION_ENTER_CAR_MODE)
+          addAction(android.app.UiModeManager.ACTION_EXIT_CAR_MODE)
+        },
+      )
+    }
     // A song shown by a mix of a previous instance is not the one this player is on.
     MixDisplay.clear()
     instanceRef = java.lang.ref.WeakReference(this)
@@ -2350,6 +2437,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         skipSilenceEnabled = dataStore.get(SkipSilenceKey, false)
       }
       addAnalyticsListener(PlaybackStatsListener(false, this@MusicService))
+      addAnalyticsListener(diagAnalytics)
     }
     return player
   }
@@ -2369,6 +2457,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   }
 
   private fun handleAudioFocusChange(focusChange: Int) {
+    diagLog("focus", "audio focus change $focusChange")
     when (focusChange) {
       AudioManager.AUDIOFOCUS_GAIN,
       AudioManager.AUDIOFOCUS_GAIN_TRANSIENT -> {
@@ -6002,6 +6091,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     } catch (e: Exception) {}
 
     audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
+    runCatching { unregisterReceiver(diagReceiver) }
+    diagLog("service", "destroyed")
     usbDacManager.unregister()
     castConnectionHandler?.release()
     if (dataStore.get(PersistentQueueKey, true)) {
