@@ -147,6 +147,8 @@ object BlendRenderer {
   private const val MIN_DRIFT_MS = 4.0
   /** How far the stretched outgoing song may beat from the next one's period (~10 ms over 16 beats). */
   private const val MAX_GRID_MISMATCH = 0.001
+  /** A kick grid this far off the tracker's line (a few hundredths of a ms per beat): not the beat. */
+  private const val MAX_GRID_OFF_TRACKER = 0.003
   /** Close enough to keep when the transition is due before a try reaches the target (ms). */
   private const val NEAR_P95_MS = 15.0
   private const val NEAR_MAX_MS = 25.0
@@ -371,8 +373,15 @@ object BlendRenderer {
     // A side whose kick does not fold (a rolling or broken kick, a stretch with little of it): its
     // grid from the beat tracker's beats instead, when they agree on one phase. The checked tries
     // below still decide whether the blend locks; refusing here sent half the techno pairs to a fade.
-    val gOutUsed = gOut?.takeIf { it.sharpness >= MIN_SHARPNESS } ?: trackerGrid(outBeats, gOut?.period ?: outFit.period, tMs - 8_000, tMs + lMs * r + 500)
-    val gInUsed = gIn?.takeIf { it.sharpness >= MIN_SHARPNESS } ?: trackerGrid(incBeats, gIn?.period ?: pIn, sMs - 500, sMs + lMs + 500)
+    // A kick that folds, but to a tempo off the line through the beat tracker's beats (YumaPlayer's
+    // local grid, least squares over the beats near the blend): it folded something else, the
+    // off-beat bass of a thin outro ("Runaway": 499.2 ms against the tracker's 495.7, 43 beats 7.9 ms
+    // off the line, the stretch then 1.3 % off the next song). The line's tempo is the one then.
+    fun onLine(g: Grid, f: Fit, p: Double) = f.rmsMs.isNaN() || abs(g.period / p - 1) <= MAX_GRID_OFF_TRACKER
+    val outOk = gOut?.takeIf { it.sharpness >= MIN_SHARPNESS && onLine(it, outFit, outFit.period) }
+    val inOk = gIn?.takeIf { it.sharpness >= MIN_SHARPNESS && onLine(it, incFit, pIn) }
+    val gOutUsed = outOk ?: trackerGrid(outBeats, gOut?.takeIf { onLine(it, outFit, outFit.period) }?.period ?: outFit.period, tMs - 8_000, tMs + lMs * r + 500)
+    val gInUsed = inOk ?: trackerGrid(incBeats, gIn?.takeIf { onLine(it, incFit, pIn) }?.period ?: pIn, sMs - 500, sMs + lMs + 500)
     if (gOutUsed !== gOut || gInUsed !== gIn) {
       log("grids from the beat tracker: outgoing " + (gOutUsed?.let { "%.3f ms (agree %.2f)".format(it.period, it.agree) } ?: "none") +
         ", next " + (gInUsed?.let { "%.3f ms (agree %.2f)".format(it.period, it.agree) } ?: "none"))
@@ -492,7 +501,9 @@ object BlendRenderer {
       log("stretched outgoing grid: %.3f ms (wanted %.3f, %.1fx sharp)".format(it.period, gIn.period, it.sharpness))
       // A grid with no clear kick (under [MIN_SHARPNESS]) is no measure: it read 0.9 % off on a sung
       // EDM track the beat tracker had at a steady 121 bpm. The checked tries below decide then.
-      if (abs(off) > MAX_GRID_MISMATCH && it.sharpness >= MIN_SHARPNESS) {
+      // Nor is it where the outgoing kick did not fold before the stretch either (its grid is the
+      // tracker's): the same thin kick read again ("Runaway": +0.39 % on a stretch the tracker had right).
+      if (abs(off) > MAX_GRID_MISMATCH && it.sharpness >= MIN_SHARPNESS && gOut.sharpness >= MIN_SHARPNESS) {
         return null to "the stretched song beats %.2f %% off the next one's grid".format(off * 100)
       }
     }
