@@ -11,6 +11,7 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.roundToInt
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
@@ -416,6 +417,9 @@ class BlendBench {
       else (0 until minOf(3, a.size, b.size)).map { a[it] to b[it] } + (b.first() to a.last())
     }
     val groups = dirs.zip(folders).map { (d, f) -> d to f.zipWithNext() } + ("across genres" to cross)
+    // The dry run of ClubCraft's mix-out and length against ours, per beat-matched pair.
+    val dry = ArrayList<Triple<String, String, Int>>()
+    val guarded = ArrayList<Pair<String, Int>>()
     for ((d, pairs) in groups) {
       log("== $d: ${pairs.size} pairs")
       for ((fa, fb) in pairs) {
@@ -447,6 +451,21 @@ class BlendBench {
           val secs = a.track.sections
           fun sectionAt(t: Long) = secs?.firstOrNull { t >= it.startMs && t < it.endMs }?.kind?.name ?: "-"
           val lastDrop = secs?.lastOrNull { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP && it.startMs <= plan.triggerMs }
+          if (plan.club || plan.style == AutomixPlanner.Style.BEAT_MATCH) {
+            val now = exitShape(a.track, plan.triggerMs.toDouble(), plan.overlapMs.toDouble())
+            val cc = clubCraftExit(a.track, b.track)
+            log("      ours: %s".format(now))
+            if (cc != null) {
+              val ccShape = exitShape(a.track, cc.first, cc.second * a.track.periodMs)
+              log("      ClubCraft: mix-out %.1f s, %d beats (%s): %s".format(cc.first / 1000.0, cc.second, cc.third, ccShape))
+              dry += Triple(now, ccShape, cc.second)
+            }
+            clubCraftExit(a.track, b.track, guard = true)?.let { g ->
+              val gShape = exitShape(a.track, g.first, g.second * a.track.periodMs)
+              log("      guarded: mix-out %.1f s, %d beats (%s): %s".format(g.first / 1000.0, g.second, g.third, gShape))
+              guarded += gShape to g.second
+            }
+          }
           log("      exit at %.1f s in %s (lands in %s), %s; sections: %s".format(
             plan.triggerMs / 1000.0, sectionAt(plan.triggerMs), sectionAt(landOut),
             lastDrop?.let { "%.0f beats after the last drop".format((plan.triggerMs - it.startMs) / a.track.periodMs) } ?: "no drop before it",
@@ -454,6 +473,85 @@ class BlendBench {
         }
       }
     }
+    val n = dry.size
+    fun count(i: Int, key: String) = dry.count { (if (i == 0) it.first else it.second).contains(key) }
+    log("== dry run, $n beat-matched pairs: exits within 32 beats after a drop start: ours %d, ClubCraft %d; blends over the outgoing song's own next drop: ours %d, ClubCraft %d; ClubCraft lengths: %s".format(
+      count(0, "AFTER-DROP"), count(1, "AFTER-DROP"), count(0, "OVER-DROP"), count(1, "OVER-DROP"),
+      dry.groupingBy { it.third }.eachCount().toSortedMap().entries.joinToString { "${it.key} beats x${it.value}" }))
+    log("== guarded: after a drop %d, over its own next drop %d, lengths %s".format(
+      guarded.count { it.first.contains("AFTER-DROP") }, guarded.count { it.first.contains("OVER-DROP") },
+      guarded.groupingBy { it.second }.eachCount().toSortedMap().entries.joinToString { "${it.key} beats x${it.value}" }))
+}
+
+  /** Where a blend of [lenMs] from [startMs] sits in [t]'s shape: right after a drop, over its own next drop. */
+  private fun exitShape(t: AutomixPlanner.Track, startMs: Double, lenMs: Double): String {
+    val drops = t.sections?.filter { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP }.orEmpty()
+    val last = drops.lastOrNull { it.startMs <= startMs }
+    val after = last?.let { (startMs - it.startMs) / t.periodMs }
+    // A drop of its own starting inside the blend (or within 8 beats of its end): a build-up cut short.
+    val over = drops.firstOrNull { it.startMs > startMs && it.startMs <= startMs + lenMs + 8 * t.periodMs }
+    return "start %.1f s, %.0f beats%s%s".format(startMs / 1000.0, lenMs / t.periodMs,
+      if (after != null && after < 32) " AFTER-DROP (%.0f beats after)".format(after) else "",
+      over?.let { " OVER-DROP (its drop at %.0f s)".format(it.startMs / 1000.0) } ?: "")
+  }
+
+  /**
+   * ClubCraft's mix-out (cues.rs slot 7) and transition length (planner.rs choose_transition_beats)
+   * on our analysis: the outro start when the outro is 8..64 bars (on a 16-beat line within a bar),
+   * else 64 beats before the end of the music; 32 beats halved (to 8) until the blend fits before
+   * our hand-over room and before the next song's first drop. Beat 0 is the first downbeat with music.
+   */
+  private fun clubCraftExit(out: AutomixPlanner.Track, inc: AutomixPlanner.Track, guard: Boolean = false): Triple<Double, Int, String>? {
+    if (!out.hasBeat) return null
+    val p = out.periodMs
+    val first = (out.trustedFirstSoundMs ?: 0L).toDouble()
+    var anchor = out.headBars
+    while (anchor < first - p) anchor += 4 * p
+    while (anchor - 4 * p >= first - p) anchor -= 4 * p
+    fun beat(t: Double) = (t - anchor) / p
+    fun time(b: Double) = anchor + b * p
+    fun roundTo(b: Double, q: Double) = Math.round(b / q) * q
+    val musicEnd = beat(out.audibleEndMs)
+    val endLine = roundTo(musicEnd, 16.0)
+    var mixOut = if (endLine - 64 >= 4 * 32) endLine - 64 else endLine - 32
+    var why = "64 beats before the music's end"
+    val outro = out.sections?.firstOrNull { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.OUTRO && it.startMs > out.durationMs * 0.5 }
+    if (outro != null) {
+      val ob = Math.round(beat(outro.startMs.toDouble()) / 4.0) * 4.0
+      val barsLeft = (musicEnd - ob) / 4
+      if (barsLeft in 8.0..64.0) {
+        val l16 = roundTo(ob, 16.0)
+        mixOut = if (kotlin.math.abs(l16 - ob) <= 4) l16 else ob
+        why = "the outro"
+      }
+    }
+    // Our hand-over room after the blend (tail room and ease, as the bench plans with).
+    val limit = beat(out.audibleEndMs - 7_000 - 4_500)
+    val roomOut = limit - mixOut
+    val inFirst = (inc.trustedFirstSoundMs ?: 0L).toDouble()
+    val firstPeak = inc.sections?.firstOrNull { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP && it.startMs > inFirst + 1_000 }?.startMs?.toDouble() ?: inc.durationMs.toDouble()
+    val roomIn = (firstPeak - inFirst) / inc.periodMs
+    var beats = 32.0
+    while (beats > 8 && (beats > roomOut - 1 || beats > maxOf(roomIn, 16.0) + 0.5)) beats /= 2
+    if (guard && why != "the outro") {
+      // A drop is not cut before it has played 32 beats, and the blend does not run over the
+      // song's own next drop (pulsegrid: "do not interrupt an unresolved drop"): the latest 16-beat
+      // line in the last 64 + 32 beats of music where both hold.
+      val drops = out.sections?.filter { it.kind == echo.music.iad1tya.playback.audio.SongStructure.Kind.DROP }?.map { beat(it.startMs.toDouble()) }.orEmpty()
+      fun ok(b: Double, len: Double) = drops.none { (b - it) in 0.0..31.9 } && drops.none { it > b && it <= b + len + 8 }
+      // The longest blend that fits, the latest of those: up to 160 beats before the music's end.
+      val lines = generateSequence(Math.floor(minOf(limit - 8, endLine) / 16) * 16) { it - 16 }.takeWhile { it >= endLine - 160 }.toList()
+      val pick = lines.mapNotNull { b ->
+        val len = listOf(32.0, 16.0, 8.0).firstOrNull { len -> b + len <= limit - 1 && len <= maxOf(roomIn, 16.0) + 0.5 && ok(b, len) }
+        len?.let { b to it }
+      }.maxWithOrNull(compareBy<Pair<Double, Double>> { it.second }.thenBy { it.first })
+      if (pick != null) {
+        mixOut = pick.first
+        beats = pick.second
+        why = "guarded"
+      }
+    }
+    return Triple(time(mixOut), (maxOf(beats, 8.0).roundToInt() / 4 * 4).coerceAtLeast(8), why)
   }
 
   private fun slice(x: FloatArray, fromMs: Long, lenMs: Long): FloatArray {
