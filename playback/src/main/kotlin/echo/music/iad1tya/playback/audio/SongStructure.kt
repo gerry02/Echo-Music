@@ -29,6 +29,8 @@ object SongStructure {
     DROP('D'),
     /** Quieter, thinner (bass gone) in the middle of the song. */
     BREAKDOWN('K'),
+    /** The bars right before a drop where the beat is back but the bass is not yet, or a riser. */
+    BUILDUP('U'),
     OUTRO('O');
 
     companion object {
@@ -232,53 +234,112 @@ object SongStructure {
         s
       } ?: 0
 
+    // What plays in each bar, as ClubCraft (MIT/Apache-2.0, structure.rs) estimates it without
+    // stems: the drums from the highs (the hats), the bass from the lows, each in dB under the
+    // song's loud level mapped to 0..1, and an energy from the loudness and both.
+    fun db(r: Double) = 20 * log10(r.coerceAtLeast(1e-3))
+    fun active(r: Double, lo: Double, hi: Double) = ((db(r) - lo) / (hi - lo)).coerceIn(0.0, 1.0)
+    val drums = DoubleArray(bars) { active(bHigh[it], -12.0, -3.0) }
+    val bass = DoubleArray(bars) { active(bLow[it], -14.0, -5.0) }
+    val energy = DoubleArray(bars) { 0.5 * ((db(bAll[it]) + 15) / 15).coerceIn(0.0, 1.0) + 0.25 * (drums[it] + bass[it]) }
+
     // Phrases (the first may be shorter: the bars before the grid's first boundary).
-    class Phrase(val from: Int, val to: Int, val power: Double, val bass: Double)
+    class Phrase(val from: Int, val to: Int, val energy: Double, val drums: Double, val bass: Double)
     val phrases = ArrayList<Phrase>()
     var k = 0
     var next = if (offset == 0) PHRASE_BARS else offset
     while (k < bars) {
       val to = minOf(next, bars)
-      var p = 0.0
-      var b = 0.0
-      for (i in k until to) {
-        p += intensity[i]
-        b += bLow[i]
-      }
-      phrases += Phrase(k, to, p / (to - k), b / (to - k))
+      fun mean(x: DoubleArray) = (k until to).sumOf { x[it] } / (to - k)
+      phrases += Phrase(k, to, mean(energy), mean(drums), mean(bass))
       k = to
       next = to + PHRASE_BARS
     }
-    val top = phrases.maxOf { it.power }
-    fun full(ph: Phrase) = ph.power >= 0.72 * top && ph.bass >= 0.45
+    val n = phrases.size
+    val top = phrases.maxOf { it.energy }.coerceAtLeast(1e-9)
+    fun rel(ph: Phrase) = ph.energy / top
 
-    val firstFull = phrases.indexOfFirst(::full)
-    val lastFull = phrases.indexOfLast(::full)
-    if (firstFull < 0) return null
-    val kinds =
-      phrases.mapIndexed { i, ph ->
-        when {
-          i < firstFull -> Kind.INTRO
-          i > lastFull -> Kind.OUTRO
-          full(ph) -> if (i == firstFull || !full(phrases[i - 1])) Kind.DROP else Kind.BODY
-          else -> Kind.BREAKDOWN
-        }
+    // ClubCraft's labels: a drop has the drums, the bass and 85 % of the loudest phrase's energy;
+    // a breakdown is missing the drums or the bass; everything else with both is a groove (BODY).
+    val drop = BooleanArray(n) { phrases[it].drums >= 0.6 && phrases[it].bass >= 0.6 && rel(phrases[it]) >= 0.85 }
+    // No clear full-power part: the loudest phrases with a beat are the drops.
+    if (drop.none { it }) for (i in 0 until n) drop[i] = phrases[i].drums >= 0.5 && rel(phrases[i]) >= 0.9
+    val kinds = Array(n) { i ->
+      when {
+        drop[i] -> if (i > 0 && drop[i - 1]) Kind.BODY else Kind.DROP
+        phrases[i].drums < 0.35 || phrases[i].bass < 0.3 -> Kind.BREAKDOWN
+        else -> Kind.BODY
       }
-    // Sections: runs of the same kind (a drop is its phrase, then the body goes on).
+    }
+    val firstDrop = drop.indexOfFirst { it }
+    val lastDrop = drop.indexOfLast { it }
+    // The intro: the opening phrase always; then everything before the first drop up to where the
+    // drums drop out again after having been there (intro groove, breakdown, drop).
+    if (n > 2) kinds[0] = Kind.INTRO
+    var hadDrums = false
+    for (i in 0 until (if (firstDrop >= 0) firstDrop else minOf(n, 1))) {
+      if (hadDrums && phrases[i].drums < 0.35 && i > 0) break
+      hadDrums = hadDrums || phrases[i].drums >= 0.5
+      kinds[i] = Kind.INTRO
+    }
+    // The outro: phrases after the last drop with less energy or without the bass or the drums,
+    // and a groove left alone between outro phrases.
+    if (lastDrop >= 0) {
+      for (i in lastDrop + 1 until n) {
+        val ph = phrases[i]
+        if (rel(ph) < rel(phrases[lastDrop]) - 0.03 || ph.bass < 0.5 || ph.drums < 0.5) kinds[i] = Kind.OUTRO
+      }
+      var i = n
+      while (i > lastDrop + 1 && kinds[i - 1] == Kind.OUTRO) i--
+      for (q in i until n) kinds[q] = Kind.OUTRO
+    }
+
+    // Per bar, then the build-ups before each drop that follows something else (ClubCraft): the
+    // bars where the drums are back but the bass is not yet, 4 to 16 bars, tolerating the bar or
+    // two of silence right before the drop; or the last 4 or 8 bars of a drumless breakdown when
+    // they get busier (a snare roll, a riser).
+    val barKind = Array(bars) { Kind.BODY }
+    for ((i, ph) in phrases.withIndex()) for (j in ph.from until ph.to) barKind[j] = kinds[i]
+    val isDrop = BooleanArray(bars)
+    for ((i, ph) in phrases.withIndex()) if (drop[i]) for (j in ph.from until ph.to) isDrop[j] = true
+    for (dropBar in 1 until bars) {
+      if (!isDrop[dropBar] || isDrop[dropBar - 1]) continue
+      var regionStart = dropBar
+      while (regionStart > 0 && !isDrop[regionStart - 1]) regionStart--
+      var end = dropBar
+      while (end > regionStart && dropBar - end < 2 && drums[end - 1] < 0.3) end--
+      var tail = dropBar
+      for (t in end - 1 downTo regionStart) {
+        val e = minOf(t + 4, end)
+        val d = (t until e).sumOf { drums[it] } / (e - t)
+        val b = (t until e).sumOf { bass[it] } / (e - t)
+        if (d >= 0.4 && b < 0.5) tail = t else break
+      }
+      tail = (Math.round(tail / 4.0) * 4).toInt().coerceIn(regionStart, dropBar)
+      val len = dropBar - tail
+      val drumless = (regionStart until tail).count { drums[it] < 0.3 }
+      val bassTail = if (len > 0) (tail until dropBar).sumOf { bass[it] } / len else 1.0
+      val inIntro = (tail until dropBar).all { barKind[it] == Kind.INTRO }
+      val introOk = !inIntro || (dropBar - regionStart >= 16 && len <= 8)
+      val build =
+        if (len in 4..16 && drumless >= 4 && bassTail < 0.5 && introOk) tail
+        else if (len < 4 && dropBar - regionStart >= 12 && !inIntro) {
+          val cut = dropBar - if (dropBar - regionStart >= 24) 8 else 4
+          fun busy(a: Int, e: Int) = (a until e).sumOf { 0.5 * drums[it] + 0.03 * db(bHigh[it]) } / (e - a)
+          if (busy(cut, dropBar) > busy(regionStart, cut) + 0.12) cut else null
+        } else null
+      if (build != null) for (j in build until dropBar) barKind[j] = Kind.BUILDUP
+    }
+
+    // Sections: runs of the same kind per bar (a drop is its phrase, then the body goes on).
     fun ms(bar: Int) = (first + bar * barMs).toLong()
     val out = ArrayList<Section>()
     var i = 0
-    while (i < phrases.size) {
+    while (i < bars) {
       var j = i + 1
-      if (kinds[i] != Kind.DROP) while (j < phrases.size && kinds[j] == kinds[i]) j++
-      var p = 0.0
-      var n = 0
-      for (q in i until j) {
-        p += phrases[q].power * (phrases[q].to - phrases[q].from)
-        n += phrases[q].to - phrases[q].from
-      }
-      val endMs = if (j == phrases.size) durationMs else ms(phrases[j].from)
-      out += Section(if (i == 0) 0L else ms(phrases[i].from), endMs, kinds[i], (100 * p / n / top).toInt().coerceIn(0, 100))
+      while (j < bars && barKind[j] == barKind[i]) j++
+      val e = (i until j).sumOf { energy[it] } / (j - i)
+      out += Section(if (i == 0) 0L else ms(i), if (j == bars) durationMs else ms(j), barKind[i], (100 * e / top).toInt().coerceIn(0, 100))
       i = j
     }
     // A drop starts on the bar where the bass comes in: the phrase grid can put it a bar or two off
@@ -302,6 +363,28 @@ object SongStructure {
       out[q] = out[q].copy(startMs = at)
     }
     return out
+  }
+
+  /**
+   * Where the drums are established ([ClubCraft](MIT/Apache-2.0, cues.rs) starts the next song's
+   * blend on the phrase line of it): the start of the first two bars in a row with the drums (the
+   * highs, as in [analyze]) at least half there. Null when there is no such pair of bars.
+   */
+  fun drumsInMs(features: Features, bpm: Float, barAnchorMs: Double): Long? {
+    val high = features.high()
+    if (bpm <= 0f || high.size < 300) return null
+    val barMs = 4 * 60_000.0 / bpm
+    val first = barAnchorMs - floor(barAnchorMs / barMs) * barMs
+    val bars = floor((high.size * BLOCK_MS - first) / barMs).toInt()
+    if (bars < 2) return null
+    val level = normalize(DoubleArray(bars) { k ->
+      val from = ((first + k * barMs) / BLOCK_MS).toInt()
+      val to = ((first + (k + 1) * barMs) / BLOCK_MS).toInt().coerceAtMost(high.size)
+      if (to > from) (from until to).sumOf { high[it].toDouble() } / (to - from) else 0.0
+    })
+    fun drums(k: Int) = ((20 * log10(level[k].coerceAtLeast(1e-3)) + 12.0) / 9.0).coerceIn(0.0, 1.0)
+    val k = (0 until bars - 1).firstOrNull { drums(it) > 0.5 && drums(it + 1) > 0.5 } ?: return null
+    return (first + k * barMs).toLong()
   }
 
   /** Bars' values over the song's loud level (its 90th percentile): 1 is full. */
@@ -407,9 +490,14 @@ object SongStructure {
     return out.takeIf { it.size >= 2 }
   }
 
-  /** "I:0:15400:30;D:15400:...", then the parts after "|": "0:20000:35;20000:41000:88;..." */
-  fun encode(sections: List<Section>, parts: List<Part>? = null): String =
+  /**
+   * "I:0:15400:30;D:15400:...", then "M:<ms>" where the drums are established ([drumsInMs]; read
+   * by [decodeDrumsIn], skipped by [decode] and by older apps: it has two fields, not four), then
+   * the parts after "|": "0:20000:35;20000:41000:88;..."
+   */
+  fun encode(sections: List<Section>, parts: List<Part>? = null, drumsInMs: Long? = null): String =
     sections.joinToString(";") { "${it.kind.code}:${it.startMs}:${it.endMs}:${it.energy}" } +
+      (drumsInMs?.let { ";M:$it" } ?: "") +
       (parts?.let { p -> "|" + p.joinToString(";") { "${it.startMs}:${it.endMs}:${it.repeat}" } } ?: "")
 
   fun decodeParts(s: String?): List<Part>? =
@@ -418,6 +506,9 @@ object SongStructure {
       if (f.size != 3) return@mapNotNull null
       Part(f[0].toLongOrNull() ?: return@mapNotNull null, f[1].toLongOrNull() ?: return@mapNotNull null, f[2].toIntOrNull() ?: 0)
     }?.takeIf { it.size >= 2 }
+
+  fun decodeDrumsIn(s: String?): Long? =
+    s?.substringBefore('|')?.split(';')?.firstOrNull { it.startsWith("M:") }?.substring(2)?.toLongOrNull()
 
   fun decode(s: String?): List<Section>? =
     s?.substringBefore('|')?.takeIf { it.isNotBlank() }?.split(';')?.mapNotNull { part ->

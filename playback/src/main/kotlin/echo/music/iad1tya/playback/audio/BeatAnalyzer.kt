@@ -30,9 +30,11 @@ object BeatAnalyzer {
    * rows are measured again on the stream the mix uses. 10: the confidence leaves out a window
    * with no beat to speak of (a techno breakdown in the middle of the song pulled solid grids under
    * the blend threshold). 11: the sections carry the song's parts (verses, choruses) from its
-   * sound, which a rap song needs to be left between two of them.
+   * sound, which a rap song needs to be left between two of them. 12: the sections are labelled
+   * the way ClubCraft labels them (a drop needs the drums, the bass and 85 % of the loudest part;
+   * build-ups before drops; the outro is what follows the last drop with less in it).
    */
-  const val VERSION = 11
+  const val VERSION = 12
 
   /**
    * The version of a grid found by Beat This! — the analysis the PC bench mixes on. A grid from the
@@ -455,7 +457,8 @@ object BeatAnalyzer {
               val anchor = (result.headAnchorMs ?: result.downbeatOffsetMs ?: result.firstBeatOffsetMs).toDouble()
               val secs = SongStructure.analyze(f, result.bpm, anchor, durationUs / 1000)
               val parts = runCatching { SongStructure.parts(f, result.bpm, anchor, durationUs / 1000) }.getOrNull()
-              if (secs == null && parts == null) null else SongStructure.encode(secs.orEmpty(), parts)
+              val drumsIn = runCatching { SongStructure.drumsInMs(f, result.bpm, anchor) }.getOrNull()
+              if (secs == null && parts == null) null else SongStructure.encode(secs.orEmpty(), parts, drumsIn)
             }
             .onFailure { Timber.tag(TAG).d("Sections not measured (%s)", it.message) }
             .getOrNull()
