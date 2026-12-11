@@ -699,6 +699,7 @@ object BeatAnalyzer {
     val lastSound = windows.tail?.let { lastSoundMs(it, windows.tailStartMs) }
     // Voices at the start and the end: none in a window means before (or after) it.
     val detector = vocals
+    val voiceStart = System.nanoTime()
     val voiceHeadStart = if (windows.voiceHead != null) 0L else windows.headStartMs
     val firstVocal =
       (windows.voiceHead ?: windows.head)?.let { head ->
@@ -720,6 +721,9 @@ object BeatAnalyzer {
           }
         }
       }
+
+    // Silero over the voice windows (~150 s of audio): its time on its own in the log.
+    val voiceNote = if (detector != null) "voice %.1f s".format((System.nanoTime() - voiceStart) / 1e9) else ""
 
     // A bar grid near the start, best measured there.
     val headBars = headAnchor ?: midDownbeatMs ?: midBeatMs
@@ -762,7 +766,7 @@ object BeatAnalyzer {
       firstSoundMs = firstSound,
       lastSoundMs = lastSound,
       durationMs = windows.durationMs,
-      phaseNote = listOf(phaseNote, windows.note).filter { it.isNotBlank() }.joinToString("; "),
+      phaseNote = listOf(phaseNote, windows.note, voiceNote).filter { it.isNotBlank() }.joinToString("; "),
       firstVocalMs = firstVocal,
       lastVocalMs = lastVocal,
       tracked = tracked,
