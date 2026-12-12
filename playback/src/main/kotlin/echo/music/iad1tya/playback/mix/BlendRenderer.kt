@@ -132,11 +132,6 @@ object BlendRenderer {
   @Volatile var benchKeepClosest = false
   /** The bench's tempo ride before a stretched blend, in beats (0: the tempo jumps at the trigger). */
   @Volatile var benchRampBeats = RAMP_BEATS
-  /** The bench's stretcher of the outgoing song (channels, rate, first input frame); WSOLA if null. */
-  @Volatile var benchStretch: ((Int, Int, Long) -> Stretch)? = null
-
-  private fun stretcher(channels: Int, rate: Int, startFrame: Long): Stretch =
-    benchStretch?.invoke(channels, rate, startFrame) ?: TimeStretcher(channels, rate, startFrame, STRETCH_TOLERANCE_MS)
   const val TARGET_MAX_MS = 20.0
   private const val ANALYSIS_RATE = 22_050
   private const val CHECK_RATE = 16_000
@@ -801,7 +796,7 @@ object BlendRenderer {
     // The ride, rendered first on its own: the speed follows where the stretcher reads (its nominal
     // input position), and the output frame where that reaches the trigger is where the ride ends.
     val from = kT - rampIn
-    val stretcher = stretcher(2, src.rate, from.toLong())
+    val stretcher = TimeStretcher(2, src.rate, from.toLong(), STRETCH_TOLERANCE_MS)
     val maxOut = rampIn + after + src.rate
     var y = FloatArray(maxOut * 2)
     var produced = 0
@@ -851,7 +846,7 @@ object BlendRenderer {
       if (n > 0) System.arraycopy(src.out, kT * 2, tl, kT * 2, n * 2)
       return tl
     }
-    val stretcher = stretcher(2, src.rate, kT.toLong()).also { it.speed = r }
+    val stretcher = TimeStretcher(2, src.rate, 0L, STRETCH_TOLERANCE_MS).also { it.speed = r }
     var produced = 0
     var fed = kT
     while (produced < after && fed < src.outFrames) {

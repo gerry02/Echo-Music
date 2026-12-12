@@ -64,13 +64,6 @@ class BlendBench {
     BlendRenderer.benchKeepClosest = System.getProperty("mix.force") == "true"
     // The tempo ride before a stretched blend: -Pmix.ramp=<beats> (0: none).
     BlendRenderer.benchRampBeats = System.getProperty("mix.ramp")?.toIntOrNull() ?: 16
-    // The outgoing song's stretcher: -Pmix.stretch=signalsmith (WSOLA otherwise), both timed.
-    val signalsmith = System.getProperty("mix.stretch") == "signalsmith"
-    if (signalsmith) SignalsmithNative.load()
-    BlendRenderer.benchStretch = { ch, rate, start ->
-      if (signalsmith) SignalsmithStretch(ch, rate, start) else TimedStretch(TimeStretcher(ch, rate, start, 3.0))
-    }
-    StretchClock.reset()
     val pairs =
       if (pairArg != null) listOf(songFile(pairArg[0]) to songFile(pairArg[1]))
       else if (chain) dirs!!.flatMap { d ->
@@ -241,13 +234,6 @@ class BlendBench {
       ),
     )
     log("incoming songs stretched or tempo-ramped: 0 (always 1.0x); outgoing songs stretched: $outStretched of $synced")
-    // Every try of every render counts (the sync check renders the stretch more than once).
-    log(
-      "stretcher %s: %.0f ms of CPU for %.1f s of stretched audio (%.2f %% of real time on this PC)".format(
-        System.getProperty("mix.stretch") ?: "wsola", StretchClock.nanos / 1e6, StretchClock.outFrames / 48_000.0,
-        if (StretchClock.outFrames > 0) StretchClock.nanos / 1e9 / (StretchClock.outFrames / 48_000.0) * 100 else 0.0,
-      ),
-    )
   }
 
   /** |offset| (ms) per 4 beats: Beat This! on each song, the next song's beats against the outgoing ones, averaged. */
