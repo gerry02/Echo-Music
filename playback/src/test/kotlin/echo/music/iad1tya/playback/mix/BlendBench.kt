@@ -157,7 +157,8 @@ class BlendBench {
         }
         if (!r.synced) {
           fallback++
-          log("$tag: ${plan.style} '${plan.reason}' -> ${r.report}")
+          val recipe = if (plan.club) " [filtro ${plan.sweep}, scambio ${(plan.swapBeats * 2).toInt()} battiti, ${if (plan.midSwap) "medi, " else ""}fx ${plan.fx.name.lowercase()}]" else ""
+          log("$tag: ${plan.style}$recipe '${plan.reason}' -> ${r.report}")
           notes.forEach { log("      $it") }
           if (wav) writeWav(File(outDir, "$tag.wav".replace(Regex("[\\\\/:*?\"<>|]"), "_")), r.pcm)
           continue

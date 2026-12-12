@@ -77,18 +77,42 @@ class BlendLengthTest {
   }
 
   @Test
-  fun byDefaultTheFilterChangesFromPairToPairAndFitsTheBlend() {
-    val long = HashSet<Int>()
-    for (k in 0 until 40) {
+  fun byDefaultTheRecipeChangesFromPairToPairAndFitsTheBlend() {
+    val sweeps = HashSet<Int>()
+    val swaps = HashSet<Float>()
+    val lengths = HashSet<Long>()
+    var echoes = 0
+    for (k in 0 until 60) {
       val out = track(250_000L + k * 500L)
       val p = AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.LONG)!!
-      assertTrue(p.reason, p.sweep in 1..6)
-      long += p.sweep
+      assertTrue(p.reason, p.club)
+      val beats = Math.round(1f / p.beatFraction)
+      if (beats >= 32) assertTrue("${p.sweep}", p.sweep in 0..6) else assertTrue("${p.sweep}", p.sweep in setOf(0, 3, 4, 6))
+      // The swap never longer than half the blend.
+      assertTrue("${p.swapBeats} in $beats", p.swapBeats * 2 <= beats / 2)
+      sweeps += p.sweep
+      swaps += p.swapBeats
+      lengths += AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.MEDIUM)!!.overlapMs
+      if (p.fx == AutomixPlanner.Fx.ECHO) echoes++
       val s = AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.SHORT)!!
       // 16 beats: only the filters whose cycle fits.
       assertTrue("${s.sweep}", s.sweep in setOf(0, 3, 4, 6))
     }
-    assertTrue("$long", long.size >= 4)
+    assertTrue("$sweeps", sweeps.size >= 5)
+    assertTrue("$swaps", swaps.size >= 2)
+    assertTrue("$lengths", lengths.size >= 2)
+    assertTrue("$echoes", echoes in 5..30)
+  }
+
+  @Test
+  fun anEchoOutRingsOnTheOutgoingSongsLastBeatsOnly() {
+    for (k in 0 until 60) {
+      val p = AutomixPlanner.plan(track(250_000L + k * 500L), track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.LONG)!!
+      for (i in 0..100) {
+        val m = AutomixPlanner.mixAt(p, i / 100f)
+        if (p.fx != AutomixPlanner.Fx.ECHO || i / 100f < 1f - 2 * p.beatFraction - 1e-4f) assertEquals(0f, m.outEcho, 0f)
+      }
+    }
   }
 
   @Test
@@ -100,9 +124,9 @@ class BlendLengthTest {
     // Its voice held back until the swap, then the outgoing song's.
     val before = AutomixPlanner.mixAt(sung, 0.1f)
     val after = AutomixPlanner.mixAt(sung, 0.9f)
-    assertTrue("${before.inMidCut}", before.inMidCut > 0.6f)
+    assertTrue("${before.inMidCut}", before.inMidCut > 0.45f)
     assertEquals(0f, before.outMidCut, 1e-3f)
-    assertTrue("${after.outMidCut}", after.outMidCut > 0.6f)
+    assertTrue("${after.outMidCut}", after.outMidCut > 0.45f)
     assertEquals(0f, after.inMidCut, 1e-3f)
   }
 }

@@ -261,6 +261,8 @@ object AutomixPlanner {
     val sweep: Int = 0,
     /** A club blend whose next song sings in it: the mids swap with the basses (see clubMix). */
     val midSwap: Boolean = false,
+    /** A club blend's bass swap: over this many beats each side of [bassSwapAt]. */
+    val swapBeats: Float = 1f,
     /** The DJ effect over an automatic transition (see pickFx). */
     val fx: Fx = Fx.NONE,
   ) {
@@ -463,7 +465,8 @@ object AutomixPlanner {
       val room = if (out.hasBeat) out.periodMs * 4 else MIN_BLEND_ROOM_MS.toDouble()
       if (placed.triggerMs - positionMs < maxOf(room, MIN_BLEND_ROOM_MS.toDouble())) return null
     }
-    return placed.copy(fx = pickFx(placed, out, incoming), sweep = pickSweep(placed, out, incoming))
+    if (placed.club) return clubRecipe(placed, out, incoming)
+    return placed.copy(fx = pickFx(placed, out, incoming))
   }
 
   private fun place(
@@ -1097,12 +1100,15 @@ object AutomixPlanner {
     val inStart = clubMixIn(incoming, inFirstBar, firstPeak)
     // Room in the next song before its first drop: the blend should not run into it.
     val roomIn = maxOf((firstPeak - inStart) / incoming.periodMs, 16.0)
+    // The listener's length, one pair in three a step shorter (Medium and Long): not every
+    // blend the same length ("durate diverse").
+    val shorter = clubSweep < 0 && blendLength != Length.SHORT && Math.floorMod(pairSeed(out, incoming, 0x1E9), 3L) == 0L
     val lengths =
       when (blendLength) {
         Length.SHORT -> listOf(16.0, 8.0)
         Length.MEDIUM -> listOf(32.0, 16.0, 8.0)
         Length.LONG -> listOf(64.0, 32.0, 16.0, 8.0)
-      }
+      }.let { if (shorter) it.drop(1) else it }
     fun length(b: Double, guard: Boolean): Double? =
       lengths.firstOrNull { len ->
         b + len <= limit - 1 && len <= roomIn + 0.5 && time(b) >= earliest && (!guard || resolved(b, len))
@@ -1375,14 +1381,20 @@ object AutomixPlanner {
   private fun clubMix(plan: Plan, p: Float): Mix {
     val swap = plan.bassSwapAt
     val beat = plan.beatFraction
-    val s = smoothstep(ramp(p, swap - beat, swap + beat))
+    val half = plan.swapBeats * beat
+    val s = smoothstep(ramp(p, swap - half, swap + half))
+    // The mids over 8 beats around the swap and only half down: a 2-beat swap at 0.7 was heard as
+    // "troppo secco e veloce".
+    val m = smoothstep(ramp(p, swap - 4 * beat, swap + 4 * beat))
     val base = Mix(
       outGain = kotlin.math.cos(PI / 2 * ramp(p, swap, 1f)).toFloat(),
       inGain = sin(PI / 2 * ramp(p, 0f, swap)).toFloat(),
       outBassCut = s,
       inBassCut = 1f - s,
-      outMidCut = if (plan.midSwap) 0.7f * s else 0f,
-      inMidCut = if (plan.midSwap) 0.7f * (1f - s) else 0f,
+      outMidCut = if (plan.midSwap) 0.5f * m else 0f,
+      inMidCut = if (plan.midSwap) 0.5f * (1f - m) else 0f,
+      // An echo out: the outgoing song's last two beats into the echo, ringing on under the next.
+      outEcho = if (plan.fx == Fx.ECHO && p >= 1f - 2 * beat) 0.6f else 0f,
     )
     if (plan.sweep == 0) return base
     // Beats into the blend; one cycle closes and reopens (sin^2), on the phrase.
@@ -1400,23 +1412,36 @@ object AutomixPlanner {
   }
 
   /**
-   * The slow filter of a club blend (see [clubSweep]): drawn per pair like the effect, among those
-   * whose cycle fits the blend (32 beats or more: all; 16: the shorter ones; 8: none).
+   * A club blend's recipe, drawn per pair (the same two songs, the same recipe) so the blends of a
+   * session are not all alike ("passaggi un po' più imprevedibili e misti"): a slow filter or none
+   * (see [clubSweep]), the basses swapped over 2, 4 or 8 beats, an echo out one pair in four.
+   * Only what fits the blend: 8 beats, a quick swap and nothing else; 16, the shorter filters.
+   * A forced [clubSweep] (the bench) gives that filter, a 2-beat swap and no echo.
    */
-  private fun pickSweep(plan: Plan, out: Track, incoming: Track?): Int {
-    if (!plan.club) return 0
+  private fun clubRecipe(plan: Plan, out: Track, incoming: Track?): Plan {
     val beats = Math.round(1f / plan.beatFraction)
-    if (clubSweep >= 0) return if (beats >= 32) clubSweep else 0
-    val pool = when {
+    if (clubSweep >= 0) return plan.copy(fx = Fx.NONE, sweep = if (beats >= 32) clubSweep else 0)
+    fun draw(salt: Long, n: Int) = Math.floorMod(pairSeed(out, incoming, salt), n.toLong()).toInt()
+    val sweeps = when {
       beats >= 32 -> SWEEPS_LONG
       beats >= 16 -> SWEEPS_SHORT
-      else -> return 0
+      else -> listOf(0)
     }
-    return pool[Math.floorMod(pairSeed(out, incoming, 0x5EED), pool.size.toLong()).toInt()]
+    val swaps = when {
+      beats >= 32 -> listOf(1f, 2f, 4f)
+      beats >= 16 -> listOf(1f, 2f)
+      else -> listOf(1f)
+    }
+    return plan.copy(
+      sweep = sweeps[draw(0x5EED, sweeps.size)],
+      swapBeats = swaps[draw(0x5A9, swaps.size)],
+      fx = if (beats >= 16 && draw(0xEC0, 4) == 0) Fx.ECHO else Fx.NONE,
+    )
   }
 
-  private val SWEEPS_LONG = listOf(1, 2, 3, 4, 5, 6)
-  private val SWEEPS_SHORT = listOf(3, 4, 6)
+  /** 0: no filter (one blend in seven, one in four short). */
+  private val SWEEPS_LONG = listOf(0, 1, 2, 3, 4, 5, 6)
+  private val SWEEPS_SHORT = listOf(0, 3, 4, 6)
 
   /** A number of the pair (splitmix64 of both lengths and [salt]): the same two songs, the same draw. */
   private fun pairSeed(out: Track, incoming: Track?, salt: Long): Long {
@@ -1439,7 +1464,7 @@ object AutomixPlanner {
     return pool[Math.floorMod(pairSeed(out, incoming, 0L), pool.size.toLong()).toInt()]
   }
 
-  /** A club blend carries none (ClubCraft's automix); an exit on the one (an echo out) its own. */
+  /** A club blend's effect is drawn with its recipe (see clubRecipe). */
   private val CLUB_FX = listOf(Fx.NONE)
   private val EXIT_FX = listOf(Fx.ECHO, Fx.TAPE_STOP, Fx.FILTER, Fx.ROLL)
   /** An exit with the special effects off: none, or the high-pass sweep. */
