@@ -2,6 +2,8 @@ package echo.music.iad1tya.playback.crossfade
 
 import echo.music.iad1tya.playback.audio.BeatAnalyzer
 import echo.music.iad1tya.playback.audio.SongStructure
+import echo.music.iad1tya.playback.mix.styles.CrossmixStyle
+import echo.music.iad1tya.playback.mix.styles.StyleUse
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -263,6 +265,14 @@ object AutomixPlanner {
     val midSwap: Boolean = false,
     /** A club blend's bass swap: over this many beats each side of [bassSwapAt]. */
     val swapBeats: Float = 1f,
+    /**
+     * A club blend played as one of YumaPlayer's crossmix styles (filters with resonance, gates,
+     * phaser, orbit, room...) instead of [clubMix]; the renderer plays it once both songs are in
+     * time. Null: [clubMix] and its recipe.
+     */
+    val crossmix: CrossmixStyle? = null,
+    /** The style's close variant (Yuma's: the longer counts at quick tempos). */
+    val crossmixVariation: Int = 0,
     /** The DJ effect over an automatic transition (see pickFx). */
     val fx: Fx = Fx.NONE,
   ) {
@@ -1420,8 +1430,47 @@ object AutomixPlanner {
    */
   private fun clubRecipe(plan: Plan, out: Track, incoming: Track?): Plan {
     val beats = Math.round(1f / plan.beatFraction)
+    val variation = if (out.bpm >= 118f) 1 else 0
+    // Yuma's swap: two bars before the end (half the blend when shorter), where its curves hand over.
+    fun styled(style: CrossmixStyle) =
+      plan.copy(fx = Fx.NONE, sweep = 0, crossmix = style, crossmixVariation = variation, bassSwapAt = style.swapAt(beats).toFloat() / beats)
+    // A stunt: the outgoing song plays the style alone up to the blend's swap and the next song
+    // comes in right there, on its first bar (YumaPlayer's styles that enter at the end).
+    val handOut = plan.triggerMs + plan.overlapMs * plan.bassSwapAt.toDouble()
+    val inP = incoming?.periodMs ?: out.periodMs
+    fun stunt(style: CrossmixStyle): Plan? {
+      val len = style.lengths.filter { it <= beats }.maxOrNull() ?: return null
+      val landIn = maxOf(plan.incomingStartMs.toDouble(), len * inP)
+      return plan.copy(
+        fx = Fx.NONE, sweep = 0, crossmix = style, crossmixVariation = variation, midSwap = false,
+        triggerMs = (handOut - len * out.periodMs).roundToLong(),
+        overlapMs = (len * out.periodMs).roundToLong(),
+        incomingStartMs = (landIn - len * inP).roundToLong(),
+        beatFraction = 1f / len,
+        bassSwapAt = 1f,
+      )
+    }
+    forcedStyle?.let { return if (it.entersAtEnd) stunt(it) ?: plan else styled(it) }
     if (clubSweep >= 0) return plan.copy(fx = Fx.NONE, sweep = if (beats >= 32) clubSweep else 0)
     fun draw(salt: Long, n: Int) = Math.floorMod(pairSeed(out, incoming, salt), n.toLong()).toInt()
+    // Yuma's rule for its stunts: a lift (backspin, roll, riser...) only into a sharp rise in
+    // energy, a fall (tape stop, power down) only into a sharp drop; the everyday ones anywhere.
+    fun energy(t: Track?, ms: Double) = t?.sections?.firstOrNull { ms >= it.startMs && ms < it.endMs }?.energy
+    val outE = energy(out, handOut - 4 * out.periodMs)
+    val inE = energy(incoming, plan.incomingStartMs + 4 * inP)
+    val delta = if (outE != null && inE != null) (inE - outE) / 100f else 0f
+    val stunts = STUNTS.filter { (style, _) ->
+      when (style.use) {
+        StyleUse.Lift -> delta >= SHARP_ENERGY_CHANGE
+        StyleUse.Fall -> -delta >= SHARP_ENERGY_CHANGE
+        else -> true
+      } && style.lengths.any { it <= beats }
+    }
+    // One of Yuma's styles that both songs play through and that suits this length, a stunt, or ours.
+    val looks = CLUB_LOOKS.filter { (style, _) -> style == null || beats in style.lengths.min()..style.lengths.max() * 2 } + stunts
+    var pick = draw(0x100C, looks.sumOf { it.second })
+    val look = looks.first { (_, weight) -> (pick < weight).also { pick -= weight } }.first
+    if (look != null) return if (look.entersAtEnd) stunt(look) ?: plan else styled(look)
     val sweeps = when {
       beats >= 32 -> SWEEPS_LONG
       beats >= 16 -> SWEEPS_SHORT
@@ -1438,6 +1487,48 @@ object AutomixPlanner {
       fx = if (beats >= 16 && draw(0xEC0, 4) == 0) Fx.ECHO else Fx.NONE,
     )
   }
+
+  /**
+   * The looks of a club blend and their weights: ours ([clubMix] and its recipe, null) about one in
+   * four, YumaPlayer's everyday hand-overs more often than its flavours. Only styles where both
+   * songs play together: those that bring the next song in at the end (backspin, tape stop,
+   * risers) need a placement of their own.
+   */
+  private val CLUB_LOOKS: List<Pair<CrossmixStyle?, Int>> = listOf(
+    null to 6,
+    CrossmixStyle.BassSwap to 3,
+    CrossmixStyle.SilkBlend to 3,
+    CrossmixStyle.FilterSweep to 3,
+    CrossmixStyle.GateFade to 2,
+    CrossmixStyle.StutterGate to 2,
+    CrossmixStyle.PhaserGlide to 2,
+    CrossmixStyle.SpatialOrbit to 2,
+    CrossmixStyle.BreakdownBridge to 2,
+    CrossmixStyle.ReverbWash to 2,
+    CrossmixStyle.DopplerPass to 1,
+    CrossmixStyle.LofiMelt to 1,
+  )
+
+  /** YumaPlayer's stunts and hand-overs at the end, and their weights (see clubRecipe). */
+  private val STUNTS: List<Pair<CrossmixStyle, Int>> = listOf(
+    CrossmixStyle.EchoOut to 2,
+    CrossmixStyle.DropCut to 2,
+    CrossmixStyle.DubThrow to 1,
+    CrossmixStyle.RewindWash to 1,
+    CrossmixStyle.HighPassLift to 2,
+    CrossmixStyle.Backspin to 2,
+    CrossmixStyle.LoopRoll to 2,
+    CrossmixStyle.RiserBuild to 2,
+    CrossmixStyle.ThunderDrop to 2,
+    CrossmixStyle.TapeStop to 2,
+    CrossmixStyle.PowerDown to 2,
+  )
+
+  /** Yuma's sharp change in energy (0..1) that a lift or a fall marks. */
+  private const val SHARP_ENERGY_CHANGE = 0.3f
+
+  /** A crossmix style for every club blend (the bench's -Pmix.style); null: drawn per pair. */
+  @Volatile var forcedStyle: CrossmixStyle? = null
 
   /** 0: no filter (one blend in seven, one in four short). */
   private val SWEEPS_LONG = listOf(0, 1, 2, 3, 4, 5, 6)

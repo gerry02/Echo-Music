@@ -6,6 +6,8 @@ import echo.music.iad1tya.playback.crossfade.AutomixPlanner.Length
 import echo.music.iad1tya.playback.crossfade.AutomixPlanner.Track
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import echo.music.iad1tya.playback.mix.styles.CrossmixStyle
+import echo.music.iad1tya.playback.mix.styles.StyleUse
 import org.junit.Test
 
 /** Short / Medium / Long in the automatic mix, and the slow filter of a long club blend. */
@@ -80,28 +82,64 @@ class BlendLengthTest {
   fun byDefaultTheRecipeChangesFromPairToPairAndFitsTheBlend() {
     val sweeps = HashSet<Int>()
     val swaps = HashSet<Float>()
+    val styles = HashSet<CrossmixStyle>()
     val lengths = HashSet<Long>()
+    var ours = 0
     var echoes = 0
-    for (k in 0 until 60) {
+    for (k in 0 until 120) {
       val out = track(250_000L + k * 500L)
       val p = AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.LONG)!!
       assertTrue(p.reason, p.club)
       val beats = Math.round(1f / p.beatFraction)
+      lengths += AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.MEDIUM)!!.overlapMs
+      val style = p.crossmix
+      if (style != null) {
+        styles += style
+        // A lift or a fall only marks a sharp change in energy: none between these two alike songs.
+        assertTrue("$style", style.use != StyleUse.Lift && style.use != StyleUse.Fall)
+        assertEquals(0, p.sweep)
+        assertEquals(AutomixPlanner.Fx.NONE, p.fx)
+        if (style.entersAtEnd) assertEquals(1f, p.bassSwapAt, 0f) else assertTrue("$style $beats", beats in style.lengths.min()..style.lengths.max() * 2)
+        continue
+      }
+      ours++
       if (beats >= 32) assertTrue("${p.sweep}", p.sweep in 0..6) else assertTrue("${p.sweep}", p.sweep in setOf(0, 3, 4, 6))
       // The swap never longer than half the blend.
       assertTrue("${p.swapBeats} in $beats", p.swapBeats * 2 <= beats / 2)
       sweeps += p.sweep
       swaps += p.swapBeats
-      lengths += AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.MEDIUM)!!.overlapMs
       if (p.fx == AutomixPlanner.Fx.ECHO) echoes++
-      val s = AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.SHORT)!!
-      // 16 beats: only the filters whose cycle fits.
-      assertTrue("${s.sweep}", s.sweep in setOf(0, 3, 4, 6))
     }
-    assertTrue("$sweeps", sweeps.size >= 5)
+    assertTrue("$styles", styles.size >= 8)
+    assertTrue("$ours", ours in 10..60)
+    assertTrue("$sweeps", sweeps.size >= 3)
     assertTrue("$swaps", swaps.size >= 2)
     assertTrue("$lengths", lengths.size >= 2)
-    assertTrue("$echoes", echoes in 5..30)
+    assertTrue("$echoes of $ours", echoes <= ours / 2)
+  }
+
+  @Test
+  fun aStuntEndsTheOutgoingSongWhereTheBlendWouldHaveHandedOver() {
+    try {
+      for (style in CrossmixStyle.entries.filter { it.entersAtEnd }) {
+        // our own blend (no style drawn): where it hands over
+        AutomixPlanner.forcedStyle = null
+        AutomixPlanner.clubSweep = 0
+        val base = plan(Length.LONG)
+        AutomixPlanner.clubSweep = -1
+        AutomixPlanner.forcedStyle = style
+        val p = plan(Length.LONG)
+        assertEquals(style, p.crossmix)
+        val beats = Math.round(1f / p.beatFraction)
+        assertTrue("$style $beats", beats in style.lengths)
+        val handBase = base.triggerMs + base.overlapMs * base.bassSwapAt
+        assertEquals("$style", handBase.toDouble(), (p.triggerMs + p.overlapMs).toDouble(), 2.0)
+        assertTrue("$style", p.incomingStartMs >= 0)
+      }
+    } finally {
+      AutomixPlanner.forcedStyle = null
+      AutomixPlanner.clubSweep = -1
+    }
   }
 
   @Test

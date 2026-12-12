@@ -4,6 +4,11 @@ import echo.music.iad1tya.playback.audio.BeatAnalyzer
 import echo.music.iad1tya.playback.audio.BeatTracker
 import echo.music.iad1tya.playback.audio.MonoPcm
 import echo.music.iad1tya.playback.crossfade.AutomixPlanner
+import echo.music.iad1tya.playback.mix.styles.CrossmixRole
+import echo.music.iad1tya.playback.mix.styles.CrossmixStyle
+import echo.music.iad1tya.playback.mix.styles.FxParams
+import echo.music.iad1tya.playback.mix.styles.StyleSide
+import echo.music.iad1tya.playback.mix.styles.headroom
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.roundToInt
@@ -139,6 +144,8 @@ object BlendRenderer {
   private const val BLOCK = 64
   private const val TRIES = 5
   private const val AUDIBLE = 0.1f
+  /** How far two voices in a crossmix style get bands of their own (Yuma's yieldVocals, 0..1). */
+  private const val YIELD = 0.6f
   /** After the blend the player must still be on the outgoing song this long, for the hand-over. */
   private const val HANDOVER_SLACK_MS = 4_000L
   /** The grid's resolution (ms). */
@@ -622,7 +629,7 @@ object BlendRenderer {
       "synced on the decoded audio: outgoing x%.4f, next song x1.0000; placed by the beat tracker, then %+.1f ms onto the kick grids; $beats beats; %d segments ($how): p50 %.1f p95 %.1f max %.1f ms".format(
         r, (delta - planned) * 1000.0 / rate,
         residuals.size, percentile(sorted, 0.5), percentile(sorted, 0.95), sorted.maxOrNull() ?: 0.0,
-      ) + "; fx ${plan.fx.name.lowercase()}"
+      ) + "; fx ${plan.fx.name.lowercase()}" + (plan.crossmix?.let { "; style ${it.label}" } ?: "")
     val rideNote = if (rampIn > 0) "; tempo ridden over the %d beats before".format(benchRampBeats) else ""
     return mix(src, plan, tl, kT, lFrames, incOffset, curves, echoFrames, synced = true, stretch = r, residuals = residuals, beatMs = pIn, report = report + rideNote, rawEnd = kT - rampOut, outStart = src.outStartFrame + rampShift) to report + rideNote
   }
@@ -1235,6 +1242,76 @@ object BlendRenderer {
   }
 
   /**
+   * A club blend played as one of YumaPlayer's crossmix styles: each song through its own
+   * [StyleSide], the style read every 32 frames from the beat of the blend (beat 0 at [kT]), the two
+   * levels kept under one song's loudness together (Yuma's headroom), the voices given bands of
+   * their own when the next song sings in it. The outgoing song's echoes and room ring on after it;
+   * the next song, once it is alone and nothing rings, is copied as it is (the player takes over
+   * from it). Returns the frames where both songs are heard.
+   */
+  private fun crossmix(
+    src: BlendSources,
+    plan: AutomixPlanner.Plan,
+    style: CrossmixStyle,
+    tl: FloatArray,
+    pcm: FloatArray,
+    kT: Int,
+    lFrames: Int,
+    total: Int,
+    incOffset: Long,
+  ): Long {
+    val length = 1f / plan.beatFraction
+    val beatFrames = lFrames.toDouble() / length
+    val swap = style.swapAt(length.roundToInt()).toFloat()
+    val outSide = StyleSide(src.rate)
+    val inSide = StyleSide(src.rate)
+    val outFx = FxParams()
+    val inFx = FxParams()
+    val block = StyleSide.BLOCK
+    val a = FloatArray(block * 2)
+    val b = FloatArray(block * 2)
+    val tlFrames = tl.size / 2
+    var both = 0L
+    var k = kT
+    while (k < total) {
+      val n = minOf(block, total - k)
+      val beat = ((k - kT) / beatFrames).toFloat()
+      style.evaluate(CrossmixRole.Outgoing, beat, length, swap, plan.crossmixVariation, outFx)
+      style.evaluate(CrossmixRole.Incoming, beat, length, swap, plan.crossmixVariation, inFx)
+      if (plan.midSwap) {
+        style.yieldVocals(CrossmixRole.Outgoing, beat, length, swap, YIELD, outFx)
+        style.yieldVocals(CrossmixRole.Incoming, beat, length, swap, YIELD, inFx)
+      }
+      val outGain = outFx.gain
+      outFx.gain *= headroom(outGain, inFx.gain)
+      inFx.gain *= headroom(inFx.gain, outGain)
+      if (outFx.gain > AUDIBLE && inFx.gain > AUDIBLE && beat < length) both += n
+      val alone = beat > length + 2 && !outSide.ringing && outSide.peak < 1e-4f
+      for (i in 0 until n) {
+        val idx = k + i
+        a[i * 2] = if (idx < tlFrames) tl[idx * 2] else 0f
+        a[i * 2 + 1] = if (idx < tlFrames) tl[idx * 2 + 1] else 0f
+        val f = idx - incOffset - src.incStartFrame
+        if (f >= 0 && f < src.incFrames) {
+          b[i * 2] = src.inc[(f * 2).toInt()] * src.incLevel
+          b[i * 2 + 1] = src.inc[(f * 2 + 1).toInt()] * src.incLevel
+        } else {
+          b[i * 2] = 0f
+          b[i * 2 + 1] = 0f
+        }
+      }
+      if (alone) {
+        for (i in 0 until n * 2) pcm[k * 2 + i] += b[i]
+      } else {
+        outSide.process(a, 0, pcm, k * 2, n, outFx, beat, beatFrames, inSide.peak)
+        inSide.process(b, 0, pcm, k * 2, n, inFx, beat, beatFrames, outSide.peak)
+      }
+      k += n
+    }
+    return both
+  }
+
+  /**
    * The whole transition summed: the outgoing timeline [tl] (untouched before [kT]), the next song
    * (its frame f at output frame f + [incOffset]), each through its channel strip with [curves] over
    * the [lFrames] from [kT], then [TAIL_MS] of the next song alone.
@@ -1274,6 +1351,12 @@ object BlendRenderer {
     var tapePos = -1.0
     val tlFrames = tl.size / 2
     var k = kT
+    // Yuma's styles only once both songs are in time; a blend that fell back keeps its own curves.
+    val style = if (synced) plan.crossmix else null
+    if (style != null) {
+      both = crossmix(src, plan, style, tl, pcm, kT, lFrames, total, incOffset)
+      k = total
+    }
     while (k < total) {
       val n = minOf(BLOCK, total - k)
       val p = ((k - kT).toDouble() / lFrames).coerceIn(0.0, 1.0).toFloat()

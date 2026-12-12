@@ -44,6 +44,11 @@ class BlendBench {
     benchLength = AutomixPlanner.lengthOf(System.getProperty("mix.length"))
     // The slow filter of a club blend: -Pmix.sweep=-1 (drawn per pair, the app's default), 0 none, 1..6.
     AutomixPlanner.clubSweep = System.getProperty("mix.sweep")?.toIntOrNull() ?: -1
+    // One crossmix style for every club blend: -Pmix.style=<name> (YumaPlayer's, e.g. GateFade).
+    // -Pmix.style=all: the pair once per style, into mixbench-out/blend as "<nn> <style>.wav".
+    val styleArg = System.getProperty("mix.style")
+    val everyStyle = styleArg.equals("all", true)
+    AutomixPlanner.forcedStyle = styleArg?.let { n -> echo.music.iad1tya.playback.mix.styles.CrossmixStyle.entries.firstOrNull { it.name.equals(n, true) } }
     if (System.getProperty("mix.classify") == "true" && !dirs.isNullOrEmpty()) return classify(dirs)
     val maxPairs = System.getProperty("mix.pairs")?.toIntOrNull() ?: 40
     val wav = System.getProperty("mix.wav") == "true" || pairArg != null
@@ -88,7 +93,10 @@ class BlendBench {
         }
         chosen
       }.take(maxPairs)
-    log("blend bench: ${pairs.size} pairs")
+    val styles: List<echo.music.iad1tya.playback.mix.styles.CrossmixStyle?> =
+      if (everyStyle) echo.music.iad1tya.playback.mix.styles.CrossmixStyle.entries.toList() else listOf(AutomixPlanner.forcedStyle)
+    val runs = pairs.flatMap { p -> styles.map { p to it } }
+    log("blend bench: ${pairs.size} pairs" + if (everyStyle) " x ${styles.size} styles" else "")
 
     val segAll = ArrayList<Double>()
     val verifyAll = ArrayList<Double>()
@@ -100,9 +108,13 @@ class BlendBench {
     var noPlan = 0
     var failed = 0
     var outStretched = 0
-    for ((i, pair) in pairs.withIndex()) {
+    for ((i, run) in runs.withIndex()) {
+      val (pair, style) = run
       val (fa, fb) = pair
-      val tag = "%02d %s -> %s".format(i + 1, fa.nameWithoutExtension.take(40), fb.nameWithoutExtension.take(40))
+      if (everyStyle) AutomixPlanner.forcedStyle = style
+      val tag =
+        if (everyStyle) "%02d %s".format(i + 1, style!!.name)
+        else "%02d %s -> %s".format(i + 1, fa.nameWithoutExtension.take(40), fb.nameWithoutExtension.take(40))
       try {
         val a = decode(fa.path)
         val b = decode(fb.path)
@@ -157,7 +169,10 @@ class BlendBench {
         }
         if (!r.synced) {
           fallback++
-          val recipe = if (plan.club) " [filtro ${plan.sweep}, scambio ${(plan.swapBeats * 2).toInt()} battiti, ${if (plan.midSwap) "medi, " else ""}fx ${plan.fx.name.lowercase()}]" else ""
+          val recipe =
+            if (plan.crossmix != null) " [stile ${plan.crossmix!!.label}]"
+            else if (plan.club) " [filtro ${plan.sweep}, scambio ${(plan.swapBeats * 2).toInt()} battiti, ${if (plan.midSwap) "medi, " else ""}fx ${plan.fx.name.lowercase()}]"
+            else ""
           log("$tag: ${plan.style}$recipe '${plan.reason}' -> ${r.report}")
           notes.forEach { log("      $it") }
           if (wav) writeWav(File(outDir, "$tag.wav".replace(Regex("[\\\\/:*?\"<>|]"), "_")), r.pcm)
