@@ -541,7 +541,8 @@ class MixBench {
 
   companion object {
     /** Where the Spleeter models were downloaded for the bench (outside the repo). */
-    const val SPLEETER_DIR = "C:/Users/Nicola Gerosa/Desktop/echomusic/build-env/spleeter"
+    /** Next to the checkout (the tests run in the module's folder). */
+    const val SPLEETER_DIR = "../../build-env/spleeter"
     /** Beat This! from the app's assets, on the desktop ONNX Runtime. */
     private val beatThis by lazy {
       val dir = File("src/main/assets/beatthis")

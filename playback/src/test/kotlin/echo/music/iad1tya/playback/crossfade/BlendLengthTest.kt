@@ -79,7 +79,27 @@ class BlendLengthTest {
   }
 
   @Test
-  fun byDefaultTheRecipeChangesFromPairToPairAndFitsTheBlend() {
+  fun withTheSpecialEffectsOffOnlyPlainStylesAreDrawn() {
+    val plain = setOf(CrossmixStyle.BassSwap, CrossmixStyle.SilkBlend, CrossmixStyle.FilterSweep, CrossmixStyle.HarmonicGlide)
+    val styles = HashSet<CrossmixStyle>()
+    for (length in Length.entries) for (k in 0 until 120) {
+      val p = AutomixPlanner.plan(track(250_000L + k * 500L), track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = length)!!
+      p.crossmix?.let { styles += it }
+    }
+    assertTrue("$styles", styles.isNotEmpty() && plain.containsAll(styles))
+  }
+
+  @Test
+  fun withTheSpecialEffectsOnTheRecipeChangesFromPairToPairAndFitsTheBlend() {
+    try {
+      AutomixPlanner.specialEffects = true
+      recipesChangeAndFit()
+    } finally {
+      AutomixPlanner.specialEffects = false
+    }
+  }
+
+  private fun recipesChangeAndFit() {
     val swaps = HashSet<Float>()
     val styles = HashSet<CrossmixStyle>()
     val lengths = HashSet<Long>()

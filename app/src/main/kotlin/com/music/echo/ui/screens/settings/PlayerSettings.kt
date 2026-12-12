@@ -790,7 +790,7 @@ fun PlayerSettings(
             Material3SettingsItem(
               icon = painterResource(R.drawable.graphic_eq),
               title = { Text("Mix special effects") },
-              description = { Text("Echo, tape stop and beat roll on exits") },
+              description = { Text("Echo, backspin, tape stop, gate and other effects in the mix") },
               trailingContent = {
                 Switch(
                   checked = mixSpecialEffects,

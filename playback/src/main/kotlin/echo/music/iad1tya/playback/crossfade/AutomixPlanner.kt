@@ -1469,7 +1469,7 @@ object AutomixPlanner {
     val outE = energy(out, handOut - 4 * out.periodMs)
     val inE = energy(incoming, plan.incomingStartMs + 4 * inP)
     val delta = if (outE != null && inE != null) (inE - outE) / 100f else 0f
-    val stunts = STUNTS.filter { (style, _) ->
+    val stunts = if (!specialEffects) emptyList() else STUNTS.filter { (style, _) ->
       when (style.use) {
         StyleUse.Lift -> delta >= SHARP_ENERGY_CHANGE
         StyleUse.Fall -> -delta >= SHARP_ENERGY_CHANGE
@@ -1482,7 +1482,9 @@ object AutomixPlanner {
     val harmonic = if (harmonic(out, incoming)) listOf(CrossmixStyle.HarmonicGlide to 3) else emptyList()
     val fall = if (-delta >= SHARP_ENERGY_CHANGE) listOf(CrossmixStyle.Downlifter to 2) else emptyList()
     // One of Yuma's styles that both songs play through and that suits this length, a stunt, or ours.
+    // With the special effects off, only the plain ones: levels and filters (see [PLAIN_STYLES]).
     val looks = (CLUB_LOOKS + voices + harmonic + fall)
+      .filter { (style, _) -> style == null || specialEffects || style in PLAIN_STYLES }
       .filter { (style, _) -> style == null || beats in style.lengths.min()..style.lengths.max() * 2 } + stunts
     var pick = draw(0x100C, looks.sumOf { it.second })
     val look = looks.first { (_, weight) -> (pick < weight).also { pick -= weight } }.first
@@ -1510,6 +1512,14 @@ object AutomixPlanner {
     CrossmixStyle.ReverbWash to 2,
     CrossmixStyle.DopplerPass to 1,
     CrossmixStyle.LofiMelt to 1,
+  )
+
+  /** The styles made of levels and filters alone: all a club blend draws with [specialEffects] off. */
+  private val PLAIN_STYLES = setOf(
+    CrossmixStyle.BassSwap,
+    CrossmixStyle.SilkBlend,
+    CrossmixStyle.FilterSweep,
+    CrossmixStyle.HarmonicGlide,
   )
 
   /** YumaPlayer's stunts and hand-overs at the end, and their weights (see clubRecipe). */
@@ -1579,7 +1589,8 @@ object AutomixPlanner {
   private val SPECIAL_FX = setOf(Fx.ECHO, Fx.TAPE_STOP, Fx.ROLL)
 
   /**
-   * The special effects of an exit (echo, tape stop, beat roll): off unless the user turns them on.
+   * The special effects: an exit's (echo, tape stop, beat roll) and a club blend's styles beyond
+   * levels and filters (backspin, gate, flanger, reverb...). Off unless the user turns them on.
    * They came in untried on the phone and were heard as the drop in quality before a mix.
    */
   @Volatile var specialEffects = false

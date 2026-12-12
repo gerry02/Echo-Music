@@ -54,7 +54,7 @@ class BlendBench {
     if (System.getProperty("mix.classify") == "true" && !dirs.isNullOrEmpty()) return classify(dirs)
     val maxPairs = System.getProperty("mix.pairs")?.toIntOrNull() ?: 40
     val wav = System.getProperty("mix.wav") == "true" || pairArg != null
-    val outDir = File("C:/Users/Nicola Gerosa/Desktop/echomusic/mixbench-out/blend").apply { mkdirs() }
+    val outDir = File("../../mixbench-out/blend").canonicalFile.apply { mkdirs() }
     val report = StringBuilder()
     fun log(s: String) {
       println(s)
@@ -388,9 +388,9 @@ class BlendBench {
     val f = File(arg)
     if (f.exists()) return f
     require(Regex("[A-Za-z0-9_-]{11}").matches(arg)) { "$arg: neither a file nor a YouTube id" }
-    val cache = File("C:/Users/Nicola Gerosa/Desktop/echomusic/mixbench-out/pairs-cache").apply { mkdirs() }
+    val cache = File("../../mixbench-out/pairs-cache").canonicalFile.apply { mkdirs() }
     cache.listFiles { c -> c.name.startsWith("$arg.") }?.firstOrNull()?.let { return it }
-    val ytdlp = File("C:/Users/Nicola Gerosa/Desktop/echomusic/build-env/ytdlp-venv/Scripts/yt-dlp.exe")
+    val ytdlp = File("../../build-env/ytdlp-venv/Scripts/yt-dlp.exe").canonicalFile
     val proc = ProcessBuilder(ytdlp.path, "--no-warnings", "-q", "-f", "bestaudio", "-o", File(cache, "$arg.%(ext)s").path, "https://www.youtube.com/watch?v=$arg")
       .redirectErrorStream(true).start()
     val out = proc.inputStream.bufferedReader().readText()
@@ -406,7 +406,7 @@ class BlendBench {
    * Report: mixbench-out/blend/classify.txt.
    */
   private fun classify(dirs: List<String>) {
-    val out = File("C:/Users/Nicola Gerosa/Desktop/echomusic/mixbench-out/blend").apply { mkdirs() }
+    val out = File("../../mixbench-out/blend").canonicalFile.apply { mkdirs() }
     val report = StringBuilder()
     fun log(s: String) {
       println(s)
