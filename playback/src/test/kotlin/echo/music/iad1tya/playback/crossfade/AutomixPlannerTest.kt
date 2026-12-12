@@ -337,22 +337,16 @@ class AutomixPlannerTest {
   }
 
   @Test
-  fun withoutBeatSyncTwoBeatSongsGetALongFilteredBlendOnABar() {
+  fun withoutBeatSyncTwoBeatSongsGetThePlainFadeOnABar() {
     val plan =
       AutomixPlanner.plan(track(), track(bpm = 122f), positionMs = 60_000, fadeMs = 5_000, beatSync = false)!!
-    assertEquals(Style.SMOOTH, plan.style)
-    assertTrue(plan.filters)
-    assertTrue("${plan.overlapMs}", plan.overlapMs >= AutomixPlanner.FILTERED_BLEND_MS)
+    // Not synced: YumaPlayer's 9 s fade (family C), each at its own tempo.
+    assertTrue(plan.reason, plan.fade)
     assertEquals(1f, plan.incomingSpeed, 0f)
-    // In the outro, on a bar, and over before the song ends.
+    // In the last 30 s, on a bar, and over before the song ends.
     assertOnGrid(plan.triggerMs, 250.0, 2_000.0)
-    assertTrue(plan.triggerMs >= 140_000)
+    assertTrue("${plan.triggerMs}", plan.triggerMs >= 198_000 - 30_000)
     assertTrue(plan.triggerMs + plan.overlapMs <= 199_700)
-    // One bassline at a time: swapped in the middle.
-    assertEquals(0f, AutomixPlanner.mixAt(plan, 0.2f).outBassCut, 0.001f)
-    assertEquals(1f, AutomixPlanner.mixAt(plan, 0.2f).inBassCut, 0.001f)
-    assertEquals(1f, AutomixPlanner.mixAt(plan, 0.8f).outBassCut, 0.001f)
-    assertEquals(0f, AutomixPlanner.mixAt(plan, 0.8f).inBassCut, 0.001f)
     // A ballad keeps the user's fade, unfiltered.
     val ballad =
       AutomixPlanner.plan(track(confidence = 0f), track(), 60_000, 5_000, beatSync = false)!!
@@ -453,30 +447,18 @@ class AutomixPlannerTest {
     )
 
   @Test
-  fun aNextSongWithNoDropComesInAtItsIntrosEnd() {
-    // The analysis found no sections (a rap verse, a plain body) but it did find where the intro
-    // ends: that is the entry point. The outgoing song sings to its end, so the two are not laid
-    // over each other at all: a cut on the one, into the intro's end.
-    val out = outgoingWithSections().copy(bpm = 94f, lastVocalMs = 158_000)
-    val incoming = track(bpm = 65f, mixIn = 14_785, durationMs = 224_021)
-    val plan = AutomixPlanner.plan(out, incoming, 60_000, 5_000)!!
-    assertEquals(Style.CUT, plan.style)
-    assertEquals(14_785.0, plan.incomingStartMs.toDouble(), 2_000.0)
-    // A cut lays nothing over: at most a beat's fade, no voice over the other's.
-    assertTrue("${plan.overlapMs} ms", plan.overlapMs <= 1_000L)
-  }
-
-  @Test
   fun aCutStartsANextSongWithNoDropAtItsIntrosEnd() {
     val plan =
       AutomixPlanner.plan(
         outgoingWithSections(),
-        track(bpm = 120f, mixIn = 22_250, mixOut = null),
+        // An intro end within 32 beats of its first sound: entered there (one further in is a song
+        // not built for DJs, entered from its first bar).
+        track(bpm = 120f, mixIn = 14_250, mixOut = null),
         60_000,
         5_000,
         force = Style.CUT,
       )!!
     assertEquals(Style.CUT, plan.style)
-    assertEquals(22_250.0, plan.incomingStartMs.toDouble(), 2_000.0)
+    assertEquals(14_250.0, plan.incomingStartMs.toDouble(), 2_000.0)
   }
 }
