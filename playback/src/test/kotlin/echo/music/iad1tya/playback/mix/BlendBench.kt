@@ -42,8 +42,8 @@ class BlendBench {
     // -Pmix.classify=true: what the planner decides for each pair (no render).
     // The listener's length preset: -Pmix.length=SHORT|MEDIUM|LONG.
     benchLength = AutomixPlanner.lengthOf(System.getProperty("mix.length"))
-    // The slow filter of a long club blend: -Pmix.sweep=0..3 (see AutomixPlanner.clubSweep).
-    AutomixPlanner.clubSweep = System.getProperty("mix.sweep")?.toIntOrNull() ?: 0
+    // The slow filter of a club blend: -Pmix.sweep=-1 (drawn per pair, the app's default), 0 none, 1..6.
+    AutomixPlanner.clubSweep = System.getProperty("mix.sweep")?.toIntOrNull() ?: -1
     if (System.getProperty("mix.classify") == "true" && !dirs.isNullOrEmpty()) return classify(dirs)
     val maxPairs = System.getProperty("mix.pairs")?.toIntOrNull() ?: 40
     val wav = System.getProperty("mix.wav") == "true" || pairArg != null
@@ -62,6 +62,15 @@ class BlendBench {
     // -Pmix.chain=true: each song into the next one by name, as a queue played them.
     val chain = System.getProperty("mix.chain") == "true"
     BlendRenderer.benchKeepClosest = System.getProperty("mix.force") == "true"
+    // The tempo ride before a stretched blend: -Pmix.ramp=<beats> (0: none).
+    BlendRenderer.benchRampBeats = System.getProperty("mix.ramp")?.toIntOrNull() ?: 16
+    // The outgoing song's stretcher: -Pmix.stretch=signalsmith (WSOLA otherwise), both timed.
+    val signalsmith = System.getProperty("mix.stretch") == "signalsmith"
+    if (signalsmith) SignalsmithNative.load()
+    BlendRenderer.benchStretch = { ch, rate, start ->
+      if (signalsmith) SignalsmithStretch(ch, rate, start) else TimedStretch(TimeStretcher(ch, rate, start, 3.0))
+    }
+    StretchClock.reset()
     val pairs =
       if (pairArg != null) listOf(songFile(pairArg[0]) to songFile(pairArg[1]))
       else if (chain) dirs!!.flatMap { d ->
@@ -232,6 +241,13 @@ class BlendBench {
       ),
     )
     log("incoming songs stretched or tempo-ramped: 0 (always 1.0x); outgoing songs stretched: $outStretched of $synced")
+    // Every try of every render counts (the sync check renders the stretch more than once).
+    log(
+      "stretcher %s: %.0f ms of CPU for %.1f s of stretched audio (%.2f %% of real time on this PC)".format(
+        System.getProperty("mix.stretch") ?: "wsola", StretchClock.nanos / 1e6, StretchClock.outFrames / 48_000.0,
+        if (StretchClock.outFrames > 0) StretchClock.nanos / 1e9 / (StretchClock.outFrames / 48_000.0) * 100 else 0.0,
+      ),
+    )
   }
 
   /** |offset| (ms) per 4 beats: Beat This! on each song, the next song's beats against the outgoing ones, averaged. */

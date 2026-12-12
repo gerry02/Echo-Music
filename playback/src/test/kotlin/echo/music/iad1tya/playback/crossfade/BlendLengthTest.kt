@@ -54,24 +54,55 @@ class BlendLengthTest {
   @Test
   fun theSlowFilterStartsOpenAndLeavesTheNextSongCleanAfterTheSwap() {
     try {
-      for (v in 1..3) {
+      for (v in 1..6) {
         AutomixPlanner.clubSweep = v
         val p = plan(Length.LONG)
         assertEquals(v, p.sweep)
         assertEquals(0f, AutomixPlanner.mixAt(p, 0f).outLowPass, 1e-4f)
+        assertEquals(0f, AutomixPlanner.mixAt(p, 0f).outHighPass, 1e-4f)
         for (i in 0..100) {
           val m = AutomixPlanner.mixAt(p, i / 100f)
           assertTrue("v$v at $i: ${m.outLowPass}", m.outLowPass in 0f..0.45f)
+          assertTrue("v$v at $i: ${m.outHighPass}", m.outHighPass in 0f..0.7f)
           if (i / 100f >= p.bassSwapAt) assertEquals("v$v at $i", 0f, m.inHighPass, 1e-4f)
         }
       }
-      // Off by default: no filter at all.
       AutomixPlanner.clubSweep = 0
       val off = plan(Length.LONG)
       assertEquals(0, off.sweep)
       for (i in 0..100) assertEquals(0f, AutomixPlanner.mixAt(off, i / 100f).outLowPass, 0f)
     } finally {
-      AutomixPlanner.clubSweep = 0
+      AutomixPlanner.clubSweep = -1
     }
+  }
+
+  @Test
+  fun byDefaultTheFilterChangesFromPairToPairAndFitsTheBlend() {
+    val long = HashSet<Int>()
+    for (k in 0 until 40) {
+      val out = track(250_000L + k * 500L)
+      val p = AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.LONG)!!
+      assertTrue(p.reason, p.sweep in 1..6)
+      long += p.sweep
+      val s = AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.SHORT)!!
+      // 16 beats: only the filters whose cycle fits.
+      assertTrue("${s.sweep}", s.sweep in setOf(0, 3, 4, 6))
+    }
+    assertTrue("$long", long.size >= 4)
+  }
+
+  @Test
+  fun aNextSongSingingInTheClubBlendSwapsTheMidsWithTheBasses() {
+    val plain = plan(Length.MEDIUM)
+    assertTrue(plain.reason, plain.club && !plain.midSwap)
+    val sung = AutomixPlanner.plan(track(), track().copy(firstVocalMs = 6_000), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.MEDIUM)!!
+    assertTrue(sung.reason, sung.club && sung.midSwap)
+    // Its voice held back until the swap, then the outgoing song's.
+    val before = AutomixPlanner.mixAt(sung, 0.1f)
+    val after = AutomixPlanner.mixAt(sung, 0.9f)
+    assertTrue("${before.inMidCut}", before.inMidCut > 0.6f)
+    assertEquals(0f, before.outMidCut, 1e-3f)
+    assertTrue("${after.outMidCut}", after.outMidCut > 0.6f)
+    assertEquals(0f, after.inMidCut, 1e-3f)
   }
 }

@@ -130,6 +130,13 @@ object BlendRenderer {
   const val TARGET_P95_MS = 14.0
   /** Bench only (-Pmix.force=true): keep the closest try whatever it measures, to hear it. */
   @Volatile var benchKeepClosest = false
+  /** The bench's tempo ride before a stretched blend, in beats (0: the tempo jumps at the trigger). */
+  @Volatile var benchRampBeats = RAMP_BEATS
+  /** The bench's stretcher of the outgoing song (channels, rate, first input frame); WSOLA if null. */
+  @Volatile var benchStretch: ((Int, Int, Long) -> Stretch)? = null
+
+  private fun stretcher(channels: Int, rate: Int, startFrame: Long): Stretch =
+    benchStretch?.invoke(channels, rate, startFrame) ?: TimeStretcher(channels, rate, startFrame, STRETCH_TOLERANCE_MS)
   const val TARGET_MAX_MS = 20.0
   private const val ANALYSIS_RATE = 22_050
   private const val CHECK_RATE = 16_000
@@ -482,7 +489,7 @@ object BlendRenderer {
     }
     // The tempo change is not a jump at the trigger: the outgoing song rides to the next one's tempo
     // over the 16 beats before it, the way a DJ moves the pitch fader ("the passage is too quick").
-    val rampIn = if (abs(r - 1) < 0.003) 0 else minOf((RAMP_BEATS * outFit.period * rate / 1000).toInt(), kT - (MATCH_ROOM_MS * rate / 1000).toInt()).coerceAtLeast(0)
+    val rampIn = if (abs(r - 1) < 0.003) 0 else minOf((benchRampBeats * outFit.period * rate / 1000).toInt(), kT - (MATCH_ROOM_MS * rate / 1000).toInt()).coerceAtLeast(0)
     var rampOut = rampIn
     var rampShift = 0L
     fun timeline(r: Double): FloatArray {
@@ -621,7 +628,7 @@ object BlendRenderer {
         r, (delta - planned) * 1000.0 / rate,
         residuals.size, percentile(sorted, 0.5), percentile(sorted, 0.95), sorted.maxOrNull() ?: 0.0,
       ) + "; fx ${plan.fx.name.lowercase()}"
-    val rideNote = if (rampIn > 0) "; tempo ridden over the %d beats before".format(RAMP_BEATS) else ""
+    val rideNote = if (rampIn > 0) "; tempo ridden over the %d beats before".format(benchRampBeats) else ""
     return mix(src, plan, tl, kT, lFrames, incOffset, curves, echoFrames, synced = true, stretch = r, residuals = residuals, beatMs = pIn, report = report + rideNote, rawEnd = kT - rampOut, outStart = src.outStartFrame + rampShift) to report + rideNote
   }
 
@@ -794,7 +801,7 @@ object BlendRenderer {
     // The ride, rendered first on its own: the speed follows where the stretcher reads (its nominal
     // input position), and the output frame where that reaches the trigger is where the ride ends.
     val from = kT - rampIn
-    val stretcher = TimeStretcher(2, src.rate, from.toLong(), STRETCH_TOLERANCE_MS)
+    val stretcher = stretcher(2, src.rate, from.toLong())
     val maxOut = rampIn + after + src.rate
     var y = FloatArray(maxOut * 2)
     var produced = 0
@@ -844,7 +851,7 @@ object BlendRenderer {
       if (n > 0) System.arraycopy(src.out, kT * 2, tl, kT * 2, n * 2)
       return tl
     }
-    val stretcher = TimeStretcher(2, src.rate, 0L, STRETCH_TOLERANCE_MS).also { it.speed = r }
+    val stretcher = stretcher(2, src.rate, kT.toLong()).also { it.speed = r }
     var produced = 0
     var fed = kT
     while (produced < after && fed < src.outFrames) {

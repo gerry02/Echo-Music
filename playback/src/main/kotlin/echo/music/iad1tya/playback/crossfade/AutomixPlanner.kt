@@ -259,6 +259,8 @@ object AutomixPlanner {
     val fade: Boolean = false,
     /** The slow filter of a long club blend (see [clubSweep]): 0 none. */
     val sweep: Int = 0,
+    /** A club blend whose next song sings in it: the mids swap with the basses (see clubMix). */
+    val midSwap: Boolean = false,
     /** The DJ effect over an automatic transition (see pickFx). */
     val fx: Fx = Fx.NONE,
   ) {
@@ -461,9 +463,7 @@ object AutomixPlanner {
       val room = if (out.hasBeat) out.periodMs * 4 else MIN_BLEND_ROOM_MS.toDouble()
       if (placed.triggerMs - positionMs < maxOf(room, MIN_BLEND_ROOM_MS.toDouble())) return null
     }
-    // The slow filter only over a club blend of 32 beats or more: a shorter one has no phrase for it.
-    val sweep = if (placed.club && placed.beatFraction <= 1f / 32 + 1e-6f) clubSweep else 0
-    return placed.copy(fx = pickFx(placed, out, incoming), sweep = sweep)
+    return placed.copy(fx = pickFx(placed, out, incoming), sweep = pickSweep(placed, out, incoming))
   }
 
   private fun place(
@@ -1141,6 +1141,12 @@ object AutomixPlanner {
     val inSings = !withStems && incoming.firstVocalMs?.let { it < inStart + beats * incoming.periodMs } == true
     if (outSings && inSings) return null
     if (outLine?.let { it > swapOut + p } == true) return null
+    // The next song singing in the blend: the mids swap with the basses, one voice at a time even
+    // where the outgoing one's is missed ("Axwell -> Runaway": the next song's intro line, 5 s in,
+    // over the outgoing song at full level, "una sovrapposizione di voci brutta"). Shortening the
+    // blend instead left 8 beats there, 4 s.
+    val inLine = incoming.firstVocalMs?.takeIf { !withStems && it < BeatAnalyzer.VOICE_HEAD_MS - 1_000 }
+    val midSwap = inLine != null && inLine < inStart + beats * incoming.periodMs
     return Plan(
       style = Style.BEAT_MATCH,
       triggerMs = trigger.roundToLong(),
@@ -1152,6 +1158,7 @@ object AutomixPlanner {
       beatFraction = (1.0 / beats).toFloat(),
       filters = true,
       club = true,
+      midSwap = midSwap,
       reason = "club blend ${beats.toInt()} beats " + (if (atOutro != null) "on the outro" else "after the drop has played out") +
         if (inStart > inFirstBar + 1) ", from the next song's drums (${(inStart / 1000).roundToLong()} s)" else ", from the next song's first bar",
     )
@@ -1374,16 +1381,49 @@ object AutomixPlanner {
       inGain = sin(PI / 2 * ramp(p, 0f, swap)).toFloat(),
       outBassCut = s,
       inBassCut = 1f - s,
+      outMidCut = if (plan.midSwap) 0.7f * s else 0f,
+      inMidCut = if (plan.midSwap) 0.7f * (1f - s) else 0f,
     )
     if (plan.sweep == 0) return base
     // Beats into the blend; one cycle closes and reopens (sin^2), on the phrase.
     val b = p / beat
     fun breathe(period: Float, depth: Float) = (depth * sin(PI * b / period).let { it * it }).toFloat()
+    val rise = 1f - smoothstep(ramp(p, 0f, swap))
     return when (plan.sweep) {
       1 -> base.copy(outLowPass = breathe(32f, 0.42f))
-      2 -> base.copy(outLowPass = breathe(32f, 0.42f), inHighPass = 0.45f * (1f - smoothstep(ramp(p, 0f, swap))))
-      else -> base.copy(outLowPass = breathe(16f, 0.30f))
+      2 -> base.copy(outLowPass = breathe(32f, 0.42f), inHighPass = 0.45f * rise)
+      3 -> base.copy(outLowPass = breathe(16f, 0.30f))
+      4 -> base.copy(outLowPass = breathe(8f, 0.24f))
+      5 -> base.copy(outHighPass = breathe(32f, 0.40f))
+      else -> base.copy(inHighPass = 0.45f * rise, outHighPass = 0.7f * smoothstep(ramp(p, swap, 1f)))
     }
+  }
+
+  /**
+   * The slow filter of a club blend (see [clubSweep]): drawn per pair like the effect, among those
+   * whose cycle fits the blend (32 beats or more: all; 16: the shorter ones; 8: none).
+   */
+  private fun pickSweep(plan: Plan, out: Track, incoming: Track?): Int {
+    if (!plan.club) return 0
+    val beats = Math.round(1f / plan.beatFraction)
+    if (clubSweep >= 0) return if (beats >= 32) clubSweep else 0
+    val pool = when {
+      beats >= 32 -> SWEEPS_LONG
+      beats >= 16 -> SWEEPS_SHORT
+      else -> return 0
+    }
+    return pool[Math.floorMod(pairSeed(out, incoming, 0x5EED), pool.size.toLong()).toInt()]
+  }
+
+  private val SWEEPS_LONG = listOf(1, 2, 3, 4, 5, 6)
+  private val SWEEPS_SHORT = listOf(3, 4, 6)
+
+  /** A number of the pair (splitmix64 of both lengths and [salt]): the same two songs, the same draw. */
+  private fun pairSeed(out: Track, incoming: Track?, salt: Long): Long {
+    var z = out.durationMs * 1_000_003L + (incoming?.durationMs ?: 0L) + salt * 0x2545F4914F6CDD1DL + -0x61c8864680b583ebL
+    z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
+    z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
+    return z xor (z ushr 31)
   }
 
   /**
@@ -1396,11 +1436,7 @@ object AutomixPlanner {
     // Seeded by the pair: the same two songs, the same effect; spread evenly over pairs.
     // The seed scrambled first (splitmix64): pairs of similar lengths drew the same effect (five
     // tape stops in seven rap exits).
-    var z = out.durationMs * 1_000_003L + (incoming?.durationMs ?: 0L) + -0x61c8864680b583ebL
-    z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
-    z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
-    z = z xor (z ushr 31)
-    return pool[Math.floorMod(z, pool.size.toLong()).toInt()]
+    return pool[Math.floorMod(pairSeed(out, incoming, 0L), pool.size.toLong()).toInt()]
   }
 
   /** A club blend carries none (ClubCraft's automix); an exit on the one (an echo out) its own. */
@@ -1417,15 +1453,19 @@ object AutomixPlanner {
   @Volatile var specialEffects = false
 
   /**
-   * A slow filter over a long club blend, on whole phrases, to try by ear (off until chosen). Ideas
-   * from ClubCraft's FilterOut lane (a low-pass on the outgoing deck) and YumaPlayer's dive curve;
-   * no resonance (the strip's filters have none), nothing before the overlap, the next song clean
-   * after the bass swap.
+   * The slow filter over a club blend, on whole phrases: -1 (the default) a different one from pair
+   * to pair, as streaming automixes vary theirs ("li metterei un po' a random tutti"); 0 none; 1..6
+   * that one (the bench). Ideas from ClubCraft's FilterOut lane (a low-pass on the outgoing deck)
+   * and YumaPlayer's dive curve; no resonance (the strip's filters have none), nothing before the
+   * overlap, the next song clean after the bass swap.
    * - 1: the outgoing song breathes under a low-pass (to ~4.5 kHz and back) once per 32 beats;
    * - 2: as 1, and the next song rises through a high-pass that opens by the swap;
-   * - 3: the outgoing low-pass closes and reopens every 16 beats, shallower (~7 kHz).
+   * - 3: the outgoing low-pass closes and reopens every 16 beats, shallower (~7 kHz);
+   * - 4: a quicker, light low-pass wobble, every 8 beats;
+   * - 5: the outgoing song thins under a high-pass and fills again, once per 32 beats;
+   * - 6: the next song rises through a high-pass by the swap, the outgoing one thins out after it.
    */
-  @Volatile var clubSweep = 0
+  @Volatile var clubSweep = -1
 
 
   private fun smooth(

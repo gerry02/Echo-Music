@@ -25,14 +25,14 @@ class TimeStretcher(
    * computed place (its beats are lined up by arithmetic on those places).
    */
   toleranceMs: Double = 10.0,
-) {
+) : Stretch {
   private val frameLen = ((sampleRate * 0.040).toInt() / 2) * 2
   private val hop = frameLen / 2
   private val tolerance = (sampleRate * toleranceMs / 1000.0).toInt()
   private val window = FloatArray(frameLen) { i -> (0.5 - 0.5 * cos(2 * PI * i / frameLen)).toFloat() }
 
   /** Input frames per output frame: above 1 plays faster. */
-  var speed = 1.0
+  override var speed = 1.0
 
   /** Frames follow on without search (see the class doc); set at speed 1 to hand over. */
   var exact = false
@@ -50,7 +50,7 @@ class TimeStretcher(
     get() = produced
 
   /** Where the tempo puts the next output frame in the input (frames, fractional). */
-  val nominalInputPosition: Double
+  override val nominalInputPosition: Double
     get() = nominal
 
   /**
@@ -60,7 +60,7 @@ class TimeStretcher(
   val exactInputPosition: Long
     get() = if (prevStart < 0) nominal.roundToLong() else prevStart + hop
 
-  fun process(input: FloatArray, offset: Int, frames: Int): FloatArray {
+  override fun process(input: FloatArray, offset: Int, frames: Int): FloatArray {
     append(input, offset, frames)
     var out = FloatArray(0)
     var outFrames = 0
