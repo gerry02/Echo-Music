@@ -257,6 +257,8 @@ object AutomixPlanner {
     val underwater: Boolean = false,
     /** YumaPlayer's plain fade (see fadeOut and fadeMix): two songs whose tempos are apart. */
     val fade: Boolean = false,
+    /** The slow filter of a long club blend (see [clubSweep]): 0 none. */
+    val sweep: Int = 0,
     /** The DJ effect over an automatic transition (see pickFx). */
     val fx: Fx = Fx.NONE,
   ) {
@@ -302,6 +304,19 @@ object AutomixPlanner {
     /** The outgoing song slows to a halt like a stopped turntable; the next one lands on the one. */
     TAPE_STOP,
   }
+
+  /**
+   * The length the listener asked for (Smart Crossmix's Short / Medium / Long), a target: the
+   * longest that fits up to it is planned. Medium is the planner's own default.
+   * - club blend (B): 16 / 32 / 64 beats;
+   * - underwater hand-over (A): 8 / 16 / 32 beats beat-matched (within 8 / 16 / 24 s), 8.5 s at
+   *   most when not (two beats apart);
+   * - fade (C): 6 / 9 / 12 s.
+   */
+  enum class Length { SHORT, MEDIUM, LONG }
+
+  /** The length preset by its name (CrossmixLength); Medium when unknown. */
+  fun lengthOf(name: String?): Length = Length.entries.firstOrNull { it.name == name } ?: Length.MEDIUM
 
   /** Beats of a manual transition per Smart Crossmix length preset (by its name). */
   fun beatsForLength(lengthName: String?): Int =
@@ -432,7 +447,10 @@ object AutomixPlanner {
      * first line after the blend, so they need not decide where it starts.
      */
     stems: Boolean = false,
+    /** The listener's length preset (see [Length]). */
+    length: Length = Length.MEDIUM,
   ): Plan? {
+    blendLength = length
     val placed = place(out, incoming, positionMs, fadeMs, beatSync, tailRoomMs, force, stems) ?: return null
     // A seek into the last seconds is followed by a re-plan from the new position: a plain filtered
     // fade squeezed in right where the listener landed has nothing to put the two songs in time (it
@@ -443,7 +461,9 @@ object AutomixPlanner {
       val room = if (out.hasBeat) out.periodMs * 4 else MIN_BLEND_ROOM_MS.toDouble()
       if (placed.triggerMs - positionMs < maxOf(room, MIN_BLEND_ROOM_MS.toDouble())) return null
     }
-    return placed.copy(fx = pickFx(placed, out, incoming))
+    // The slow filter only over a club blend of 32 beats or more: a shorter one has no phrase for it.
+    val sweep = if (placed.club && placed.beatFraction <= 1f / 32 + 1e-6f) clubSweep else 0
+    return placed.copy(fx = pickFx(placed, out, incoming), sweep = sweep)
   }
 
   private fun place(
@@ -694,6 +714,7 @@ object AutomixPlanner {
   private const val TAIL_WINDOW_MS = 30_000L
 
   @Volatile private var withStems = false
+  @Volatile private var blendLength = Length.MEDIUM
 
   /**
    * A stretch this small is left out: the drift over a blend is a few ms, while the stretcher's
@@ -1041,11 +1062,13 @@ object AutomixPlanner {
    * mix-out, with pulsegrid's rule that a drop is never cut before it has played out:
    * - Beat 0 is the first downbeat with music; the blend starts on a 16-beat line.
    * - An outro of 8 to 64 bars: the blend starts with it.
-   * - Otherwise one of the 16-beat lines of the last 160 beats of music where the outgoing song is
-   *   not within 32 beats of a drop start, and none of its own drops starts during the blend (or
-   *   within 8 beats of its end): a build-up is not cut short, a drop is heard out.
-   * - Length: 32 beats, halved (to 8) until it fits before the hand-over room and before the next
-   *   song's first drop; a line after the song's last drop first, then the longest, then the latest.
+   * - Otherwise one of the 16-beat lines of the last 160 beats of music at least 16 beats into a
+   *   drop with the basses swapped at least 32 beats into it, and none of its own drops starting
+   *   during the blend (or within 8 beats of its end): a build-up is not cut short, a drop is
+   *   heard out.
+   * - Length: the listener's (see [Length]: 16, 32 or 64 beats), halved (to 8) until it fits before
+   *   the hand-over room and before the next song's first drop; a line in or after the song's
+   *   last drop first, then the longest, then the latest.
    * Before, the blend was 64 beats placed on a phrase start inside the full-power part right after
    * a drop: on the bench 3 of 16 blends started within 32 beats of a drop and one ran over the
    * song's own next drop ("cambia subito dopo un drop"); with this rule none do.
@@ -1063,16 +1086,25 @@ object AutomixPlanner {
     val endLine = Math.round(musicEnd / 16.0) * 16.0
     val limit = beat(limitMs)
     val drops = out.sections?.filter { it.kind == SongStructure.Kind.DROP }?.map { beat(it.startMs.toDouble()) }.orEmpty()
+    // A drop is heard out: the blend starts at least 16 beats into it and the basses swap at least
+    // 32 beats into it (the next song comes in low and with no bass under its second half), and
+    // none of the outgoing song's drops starts during the blend or within 8 beats of its end.
     fun resolved(b: Double, len: Double) =
-      drops.none { (b - it) in 0.0..31.9 } && drops.none { it > b && it <= b + len + 8 }
+      drops.none { b >= it - 0.1 && (b - it < 15.9 || b + len / 2 - it < 31.9) } && drops.none { it > b && it <= b + len + 8 }
     val inFirstBar = snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, incoming.periodMs * 4)
     val firstPeak = incoming.sections?.firstOrNull { it.kind == SongStructure.Kind.DROP && it.startMs > inFirstBar + 1_000 }
       ?.startMs?.toDouble() ?: incoming.durationMs.toDouble()
     val inStart = clubMixIn(incoming, inFirstBar, firstPeak)
     // Room in the next song before its first drop: the blend should not run into it.
     val roomIn = maxOf((firstPeak - inStart) / incoming.periodMs, 16.0)
+    val lengths =
+      when (blendLength) {
+        Length.SHORT -> listOf(16.0, 8.0)
+        Length.MEDIUM -> listOf(32.0, 16.0, 8.0)
+        Length.LONG -> listOf(64.0, 32.0, 16.0, 8.0)
+      }
     fun length(b: Double, guard: Boolean): Double? =
-      listOf(32.0, 16.0, 8.0).firstOrNull { len ->
+      lengths.firstOrNull { len ->
         b + len <= limit - 1 && len <= roomIn + 0.5 && time(b) >= earliest && (!guard || resolved(b, len))
       }
     val outro = out.sections?.firstOrNull { it.kind == SongStructure.Kind.OUTRO && it.startMs > out.durationMs * 0.5 }
@@ -1093,7 +1125,7 @@ object AutomixPlanner {
         .toList()
     val (startBeat, beats) =
       atOutro
-        ?: (lines.filter { it.first > lastDrop }.ifEmpty { lines })
+        ?: (lines.filter { it.first >= lastDrop }.ifEmpty { lines })
           .maxWithOrNull(compareBy<Pair<Double, Double>> { it.second }.thenBy { it.first })
         ?: return null
     val trigger = time(startBeat)
@@ -1148,10 +1180,16 @@ object AutomixPlanner {
     val locked = matched && abs(ratio - 1f) <= MAX_TEMPO_CHANGE
     val p = out.periodMs
     val bar = 4 * p
-    // The longest whole bars that fit: 16 s beat-matched, 8.5 s not (as Yuma keeps an unmatched
-    // overlap, two beats apart).
-    val cap = if (locked) UNDERWATER_MAX_MS else UNDERWATER_UNMATCHED_MS
-    val beats = if (out.hasBeat) (listOf(16, 12, 8).firstOrNull { it * p <= cap } ?: 8) else 0
+    // The longest whole bars that fit up to the listener's length: within 16 s beat-matched (8 s
+    // short, 24 s long), 8.5 s not (as Yuma keeps an unmatched overlap, two beats apart).
+    val (most, lockedCap) =
+      when (blendLength) {
+        Length.SHORT -> 8 to 8_000.0
+        Length.MEDIUM -> 16 to UNDERWATER_MAX_MS
+        Length.LONG -> 32 to 24_000.0
+      }
+    val cap = if (locked) lockedCap else UNDERWATER_UNMATCHED_MS
+    val beats = if (out.hasBeat) (listOf(32, 24, 16, 12, 8).filter { it <= most }.firstOrNull { it * p <= cap } ?: 8) else 0
     val len = if (beats > 0) beats * p else UNDERWATER_PLAIN_MS
     val end = out.audibleEndMs
     // The player takes over after the blend: it ends that much before the music does.
@@ -1256,8 +1294,9 @@ object AutomixPlanner {
    * player's hand-over room kept), on a bar; the next song from its first sound. Curves: [fadeMix].
    */
   private fun fadeOut(out: Track, incoming: Track, earliest: Long, tailRoomMs: Long): Plan? {
+    val fadeLen = when (blendLength) { Length.SHORT -> 6_000.0; Length.MEDIUM -> FADE_MS; Length.LONG -> 12_000.0 }
     val end = out.audibleEndMs
-    val latest = end - roomAfter(1f, tailRoomMs) - FADE_MS
+    val latest = end - roomAfter(1f, tailRoomMs) - fadeLen
     val first = maxOf(earliest.toDouble(), end - UNDERWATER_WINDOW_MS)
     if (latest < first) return null
     val lastLine = out.lastVocalMs?.takeIf { it > out.durationMs - BeatAnalyzer.VOICE_TAIL_MS + 1_000 }?.toDouble()
@@ -1271,13 +1310,13 @@ object AutomixPlanner {
       style = Style.SMOOTH,
       triggerMs = start.roundToLong(),
       incomingStartMs = (incoming.trustedFirstSoundMs ?: 0L).coerceAtLeast(0L),
-      overlapMs = FADE_MS.roundToLong(),
+      overlapMs = fadeLen.roundToLong(),
       incomingSpeed = 1f,
       restoreMs = 0L,
       bassSwapAt = 0.5f,
       beatFraction = 1f / 16,
       fade = true,
-      reason = "fade 9 s in the last 30 s, tempos apart" + if (lastLine != null && start >= lastLine) ", after the last line" else "",
+      reason = "fade ${(fadeLen / 1000).roundToLong()} s in the last 30 s, tempos apart" + if (lastLine != null && start >= lastLine) ", after the last line" else "",
     )
   }
 
@@ -1330,12 +1369,21 @@ object AutomixPlanner {
     val swap = plan.bassSwapAt
     val beat = plan.beatFraction
     val s = smoothstep(ramp(p, swap - beat, swap + beat))
-    return Mix(
+    val base = Mix(
       outGain = kotlin.math.cos(PI / 2 * ramp(p, swap, 1f)).toFloat(),
       inGain = sin(PI / 2 * ramp(p, 0f, swap)).toFloat(),
       outBassCut = s,
       inBassCut = 1f - s,
     )
+    if (plan.sweep == 0) return base
+    // Beats into the blend; one cycle closes and reopens (sin^2), on the phrase.
+    val b = p / beat
+    fun breathe(period: Float, depth: Float) = (depth * sin(PI * b / period).let { it * it }).toFloat()
+    return when (plan.sweep) {
+      1 -> base.copy(outLowPass = breathe(32f, 0.42f))
+      2 -> base.copy(outLowPass = breathe(32f, 0.42f), inHighPass = 0.45f * (1f - smoothstep(ramp(p, 0f, swap))))
+      else -> base.copy(outLowPass = breathe(16f, 0.30f))
+    }
   }
 
   /**
@@ -1367,6 +1415,17 @@ object AutomixPlanner {
    * They came in untried on the phone and were heard as the drop in quality before a mix.
    */
   @Volatile var specialEffects = false
+
+  /**
+   * A slow filter over a long club blend, on whole phrases, to try by ear (off until chosen). Ideas
+   * from ClubCraft's FilterOut lane (a low-pass on the outgoing deck) and YumaPlayer's dive curve;
+   * no resonance (the strip's filters have none), nothing before the overlap, the next song clean
+   * after the bass swap.
+   * - 1: the outgoing song breathes under a low-pass (to ~4.5 kHz and back) once per 32 beats;
+   * - 2: as 1, and the next song rises through a high-pass that opens by the swap;
+   * - 3: the outgoing low-pass closes and reopens every 16 beats, shallower (~7 kHz).
+   */
+  @Volatile var clubSweep = 0
 
 
   private fun smooth(

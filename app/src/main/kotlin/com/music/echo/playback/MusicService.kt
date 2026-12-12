@@ -7139,6 +7139,8 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           beatSync = AUTOMIX_BEAT_SYNC,
           // Room for the engine's hand-over: it eases the next song back to its tempo after the blend.
           tailRoomMs = handoverRoom,
+          // The length preset applies to the automatic mix too (a target: the longest that fits).
+          length = AutomixPlanner.lengthOf(dataStore.get(CrossmixLengthKey, CrossmixLength.MEDIUM.name)),
         )
       } else {
         AutomixPlanner.planStyled(

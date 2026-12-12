@@ -30,6 +30,8 @@ import org.junit.Test
 class BlendBench {
   private val rate = 48_000
 
+  private var benchLength = AutomixPlanner.Length.MEDIUM
+
   @Test
   fun bench() {
     val dirs = System.getProperty("mix.dir")?.split(';')?.filter { it.isNotBlank() }
@@ -38,6 +40,10 @@ class BlendBench {
     val pairArg = System.getProperty("mix.pair")?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
     assumeTrue("set -Pmix.dir or -Pmix.pair to run the blend bench", !dirs.isNullOrEmpty() || pairArg?.size == 2)
     // -Pmix.classify=true: what the planner decides for each pair (no render).
+    // The listener's length preset: -Pmix.length=SHORT|MEDIUM|LONG.
+    benchLength = AutomixPlanner.lengthOf(System.getProperty("mix.length"))
+    // The slow filter of a long club blend: -Pmix.sweep=0..3 (see AutomixPlanner.clubSweep).
+    AutomixPlanner.clubSweep = System.getProperty("mix.sweep")?.toIntOrNull() ?: 0
     if (System.getProperty("mix.classify") == "true" && !dirs.isNullOrEmpty()) return classify(dirs)
     val maxPairs = System.getProperty("mix.pairs")?.toIntOrNull() ?: 40
     val wav = System.getProperty("mix.wav") == "true" || pairArg != null
@@ -112,7 +118,7 @@ class BlendBench {
         log("$tag: voice, outgoing ${voice(a, aMs)}; next ${voice(b, bMs)}; last line out $lastOut, first line next $firstIn")
         val secA = sectionsOf(a, ra)
         val plan =
-          AutomixPlanner.plan(track(ra, aMs, secA), track(rb, bMs, sectionsOf(b, rb)), positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
+          AutomixPlanner.plan(track(ra, aMs, secA), track(rb, bMs, sectionsOf(b, rb)), positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L, length = benchLength)
         log(
           "$tag: outgoing sections " + (secA.first?.joinToString { "${it.kind} %.1f-%.1f s".format(it.startMs / 1000.0, it.endMs / 1000.0) } ?: "none") +
             "; parts " + (secA.second?.joinToString(" ") { "%.1f-%.1f:%d".format(it.startMs / 1000.0, it.endMs / 1000.0, it.repeat) } ?: "none") +
@@ -431,10 +437,12 @@ class BlendBench {
           log("${fa.name} -> ${fb.name}: analysis failed")
           continue
         }
-        val plan = AutomixPlanner.plan(a.track, b.track, positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L)
+        val plan = AutomixPlanner.plan(a.track, b.track, positionMs = 0, fadeMs = 8_000, tailRoomMs = 7_000L, length = benchLength)
         val gap = abs(AutomixPlanner.foldRatio(a.track.bpm / b.track.bpm) - 1f) * 100
         val family = when {
           plan == null -> "C"
+          plan.underwater -> "A"
+          plan.fade -> "C"
           plan.style == AutomixPlanner.Style.BEAT_MATCH || plan.style == AutomixPlanner.Style.LOOP_ROLL -> "B"
           plan.style == AutomixPlanner.Style.ECHO_OUT && a.track.sung -> "A"
           else -> "C"
