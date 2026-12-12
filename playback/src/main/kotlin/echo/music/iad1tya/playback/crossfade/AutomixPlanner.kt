@@ -1207,7 +1207,7 @@ object AutomixPlanner {
    *   not within 32 beats of a drop start, and none of its own drops starts during the blend (or
    *   within 8 beats of its end): a build-up is not cut short, a drop is heard out.
    * - Length: 32 beats, halved (to 8) until it fits before the hand-over room and before the next
-   *   song's first drop; the longest that fits wins, then the latest.
+   *   song's first drop; a line after the song's last drop first, then the longest, then the latest.
    * Before, the blend was 64 beats placed on a phrase start inside the full-power part right after
    * a drop: on the bench 3 of 16 blends started within 32 beats of a drop and one ran over the
    * song's own next drop ("cambia subito dopo un drop"); with this rule none do.
@@ -1244,11 +1244,18 @@ object AutomixPlanner {
       val b = if (abs(l16 - ob) <= 4) l16 else ob
       if ((musicEnd - ob) / 4 in 8.0..64.0) length(b, guard = false)?.let { b to it } else null
     }
+    // After the last drop when the blend fits there, even at 16 or 8 beats: a longer blend before
+    // it left on the build-up into that drop and never played it ("Dimitri Vegas & Like Mike ->
+    // Grey": 32 beats at 150.8 s, over the dip and the rise before the last drop at 171.4 s).
+    val lastDrop = drops.lastOrNull() ?: Double.NEGATIVE_INFINITY
+    val lines =
+      generateSequence(Math.floor(minOf(limit - 8, endLine) / 16) * 16) { it - 16 }
+        .takeWhile { it >= endLine - 160 }
+        .mapNotNull { b -> length(b, guard = true)?.let { b to it } }
+        .toList()
     val (startBeat, beats) =
       atOutro
-        ?: generateSequence(Math.floor(minOf(limit - 8, endLine) / 16) * 16) { it - 16 }
-          .takeWhile { it >= endLine - 160 }
-          .mapNotNull { b -> length(b, guard = true)?.let { b to it } }
+        ?: (lines.filter { it.first > lastDrop }.ifEmpty { lines })
           .maxWithOrNull(compareBy<Pair<Double, Double>> { it.second }.thenBy { it.first })
         ?: return null
     val trigger = time(startBeat)
@@ -1473,37 +1480,24 @@ object AutomixPlanner {
     return if (at > incoming.durationMs * 0.4) inFirstBar else at
   }
 
-  /** Bass swap at [Plan.bassSwapAt], within a beat: one bassline at a time, never none. */
+  /**
+   * The club blend as ClubCraft's automix plays it (BassSwap, no effects): the next song comes up
+   * under the outgoing one with no bass, the basses swap over two beats at [Plan.bassSwapAt] (one
+   * bassline at a time, never none), then the outgoing song fades. The outgoing song stays full to
+   * the swap: the bass carries most of a club track's energy, so the loudness holds.
+   * Before, a three-band EQ routine (highs, mids, a one-beat bass swap) with a high-pass on top on
+   * half the pairs: heard as a quick switch "tutto effettato".
+   */
   private fun clubMix(plan: Plan, p: Float): Mix {
     val swap = plan.bassSwapAt
     val beat = plan.beatFraction
-    val s = smoothstep(ramp(p, swap - beat / 2, swap + beat / 2))
-    // The outgoing song full to the swap, the next one rising under it with no bass; after it, the
-    // outgoing one (no bass now) fading. The bass carries most of a club track's energy, so the
-    // loudness holds: equal power on the whole signal instead sank it 3-4 dB towards the swap
-    // (the next song's level counted with its bass, which is cut there).
-    // Played like a DJ on a three-band EQ, a phrase at a time (four phrases of 16 beats): the next
-    // song comes in on its highs (hats, percussion) with its mids held back; in the second phrase the
-    // hats swap (the outgoing ones down) and the next song's mids open; the basses swap on the bar
-    // in the middle; in the third phrase the outgoing song's mids go, and in the last it fades out.
-    // Before, the whole blend was one bass swap under two plain fades.
-    val half = swap / 2
-    val base = Mix(
+    val s = smoothstep(ramp(p, swap - beat, swap + beat))
+    return Mix(
       outGain = kotlin.math.cos(PI / 2 * ramp(p, swap, 1f)).toFloat(),
       inGain = sin(PI / 2 * ramp(p, 0f, swap)).toFloat(),
       outBassCut = s,
       inBassCut = 1f - s,
-      inMidCut = 0.7f * (1f - smoothstep(ramp(p, half, swap - beat))),
-      outHighCut = 0.6f * smoothstep(ramp(p, half, swap)),
-      outMidCut = 0.6f * smoothstep(ramp(p, swap + beat, swap + (1f - swap) / 2)),
     )
-    // A synced blend carries no effect beyond, at most, the outgoing song thinning out under a
-    // high-pass over its last 8 beats: an echo or a dark low-pass over 27 s of two songs in time
-    // was heard as the volume behaving oddly ("il mix non è stato fluido").
-    return when (plan.fx) {
-      Fx.FILTER -> base.copy(outHighPass = 0.7f * smoothstep(ramp(p, 1f - 8 * beat, 1f)))
-      else -> base
-    }
   }
 
   /**
@@ -1523,8 +1517,8 @@ object AutomixPlanner {
     return pool[Math.floorMod(z, pool.size.toLong()).toInt()]
   }
 
-  /** The effects of a club blend, and of an exit on the one (an echo out, or a blend not synced). */
-  private val CLUB_FX = listOf(Fx.NONE, Fx.FILTER)
+  /** A club blend carries none (ClubCraft's automix); an exit on the one (an echo out) its own. */
+  private val CLUB_FX = listOf(Fx.NONE)
   private val EXIT_FX = listOf(Fx.ECHO, Fx.TAPE_STOP, Fx.FILTER, Fx.ROLL)
   /** An exit with the special effects off: none, or the high-pass sweep. */
   private val PLAIN_EXIT_FX = listOf(Fx.NONE, Fx.FILTER)
