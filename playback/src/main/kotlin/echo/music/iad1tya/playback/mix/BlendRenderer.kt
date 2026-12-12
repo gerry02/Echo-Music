@@ -1249,23 +1249,24 @@ object BlendRenderer {
   /**
    * Yuma's stunts cut the outgoing song in a sixteenth of a beat, its filter with it, and the next
    * song came in bare: a hole ("toglie il filtro di colpo"). Here the outgoing song keeps the sound
-   * the stunt brought it to (filters where they got, level) and fades over [STUNT_FADE] beats,
-   * while the next one comes in a beat early under a high-pass that opens: two filters crossing.
+   * the stunt brought it to (filters where they got, level) and fades over [STUNT_FADE] beats.
+   * The next song is under the stunt from its first beat ("piazzato sopra", not after it): it
+   * rises under a high-pass that opens, its bass in only at the end, full at the hand-over.
    * Decks (spin-back, tape stop) end by themselves and are left as they are.
    */
   private fun crossfadeStunt(style: CrossmixStyle, beat: Float, length: Float, swap: Float, variation: Int, outFx: FxParams, inFx: FxParams, held: FxParams) {
     val end = length - 0.1f
-    if (beat < end - 1f || beat > length + STUNT_FADE) return
-    style.evaluate(CrossmixRole.Outgoing, end, length, swap, variation, held)
-    if (held.deck == FxParams.Deck.Live && beat > end) {
+    if (beat < 0f || beat > length + STUNT_FADE) return
+    if (beat > end) style.evaluate(CrossmixRole.Outgoing, end, length, swap, variation, held)
+    if (beat > end && held.deck == FxParams.Deck.Live) {
       val t = ((beat - end) / (length + STUNT_FADE - end)).coerceIn(0f, 1f)
       outFx.gain = held.gain * kotlin.math.cos(t * Math.PI.toFloat() / 2)
       outFx.lowCutHz = held.lowCutHz
       outFx.highCutHz = held.highCutHz
       outFx.resonance = held.resonance
     }
-    val o = ((beat - (end - 1f)) / (length + STUNT_FADE - (end - 1f))).coerceIn(0f, 1f)
-    inFx.gain = maxOf(inFx.gain, kotlin.math.sin(minOf(1f, o * 2f) * Math.PI.toFloat() / 2))
+    val o = (beat / length).coerceIn(0f, 1f)
+    inFx.gain = maxOf(inFx.gain, kotlin.math.sin(o * Math.PI.toFloat() / 2))
     inFx.lowCutHz = maxOf(inFx.lowCutHz, 20f * (STUNT_ENTRY_HZ / 20f).pow(1f - o))
   }
 
