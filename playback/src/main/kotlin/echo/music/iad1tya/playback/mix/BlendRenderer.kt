@@ -11,6 +11,7 @@ import echo.music.iad1tya.playback.mix.styles.StyleSide
 import echo.music.iad1tya.playback.mix.styles.headroom
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
@@ -146,6 +147,9 @@ object BlendRenderer {
   private const val AUDIBLE = 0.1f
   /** How far two voices in a crossmix style get bands of their own (Yuma's yieldVocals, 0..1). */
   private const val YIELD = 0.6f
+  /** Beats a stunt's outgoing song fades over at the hand-over, and where the next one's high-pass opens from. */
+  private const val STUNT_FADE = 2f
+  private const val STUNT_ENTRY_HZ = 900f
   /** After the blend the player must still be on the outgoing song this long, for the hand-over. */
   private const val HANDOVER_SLACK_MS = 4_000L
   /** The grid's resolution (ms). */
@@ -1238,7 +1242,31 @@ object BlendRenderer {
     return mix(
       src, plan, tl, kT, lFrames, incOffset, { p -> AutomixPlanner.mixAt(plan, p) }, echoFrames,
       synced = false, stretch = 1.0, residuals = DoubleArray(0), beatMs = plan.overlapMs * plan.beatFraction.toDouble(), report = why,
+      styleUnsynced = true,
     )
+  }
+
+  /**
+   * Yuma's stunts cut the outgoing song in a sixteenth of a beat, its filter with it, and the next
+   * song came in bare: a hole ("toglie il filtro di colpo"). Here the outgoing song keeps the sound
+   * the stunt brought it to (filters where they got, level) and fades over [STUNT_FADE] beats,
+   * while the next one comes in a beat early under a high-pass that opens: two filters crossing.
+   * Decks (spin-back, tape stop) end by themselves and are left as they are.
+   */
+  private fun crossfadeStunt(style: CrossmixStyle, beat: Float, length: Float, swap: Float, variation: Int, outFx: FxParams, inFx: FxParams, held: FxParams) {
+    val end = length - 0.1f
+    if (beat < end - 1f || beat > length + STUNT_FADE) return
+    style.evaluate(CrossmixRole.Outgoing, end, length, swap, variation, held)
+    if (held.deck == FxParams.Deck.Live && beat > end) {
+      val t = ((beat - end) / (length + STUNT_FADE - end)).coerceIn(0f, 1f)
+      outFx.gain = held.gain * kotlin.math.cos(t * Math.PI.toFloat() / 2)
+      outFx.lowCutHz = held.lowCutHz
+      outFx.highCutHz = held.highCutHz
+      outFx.resonance = held.resonance
+    }
+    val o = ((beat - (end - 1f)) / (length + STUNT_FADE - (end - 1f))).coerceIn(0f, 1f)
+    inFx.gain = maxOf(inFx.gain, kotlin.math.sin(minOf(1f, o * 2f) * Math.PI.toFloat() / 2))
+    inFx.lowCutHz = maxOf(inFx.lowCutHz, 20f * (STUNT_ENTRY_HZ / 20f).pow(1f - o))
   }
 
   /**
@@ -1247,7 +1275,7 @@ object BlendRenderer {
    * levels kept under one song's loudness together (Yuma's headroom), the voices given bands of
    * their own when the next song sings in it. The outgoing song's echoes and room ring on after it;
    * the next song, once it is alone and nothing rings, is copied as it is (the player takes over
-   * from it). Returns the frames where both songs are heard.
+   * from it). Returns the frames where both songs are heard and the frame the next song is alone from.
    */
   private fun crossmix(
     src: BlendSources,
@@ -1259,25 +1287,34 @@ object BlendRenderer {
     lFrames: Int,
     total: Int,
     incOffset: Long,
-  ): Long {
-    val length = 1f / plan.beatFraction
-    val beatFrames = lFrames.toDouble() / length
+  ): Pair<Long, Int> {
+    val blendBeats = 1f / plan.beatFraction
+    val beatFrames = lFrames.toDouble() / blendBeats
+    // A stunt plays its own beats up to the hand-over; before them the outgoing song is untouched.
+    val length = if (plan.crossmixBeats > 0) plan.crossmixBeats.toFloat() else blendBeats
+    val from = if (plan.crossmixBeats > 0) plan.bassSwapAt * blendBeats - length else 0f
     val swap = style.swapAt(length.roundToInt()).toFloat()
     val outSide = StyleSide(src.rate)
     val inSide = StyleSide(src.rate)
     val outFx = FxParams()
     val inFx = FxParams()
+    val held = FxParams()
     val block = StyleSide.BLOCK
     val a = FloatArray(block * 2)
     val b = FloatArray(block * 2)
     val tlFrames = tl.size / 2
+    // the deck's memory: a loop roll or a spin-back reaches back into the bars before the blend
+    val primed = minOf(kT, tlFrames, 6 * src.rate)
+    outSide.prime(tl, (kT - primed) * 2, primed)
     var both = 0L
+    var aloneFrom = total
     var k = kT
     while (k < total) {
       val n = minOf(block, total - k)
-      val beat = ((k - kT) / beatFrames).toFloat()
+      val beat = ((k - kT) / beatFrames).toFloat() - from
       style.evaluate(CrossmixRole.Outgoing, beat, length, swap, plan.crossmixVariation, outFx)
       style.evaluate(CrossmixRole.Incoming, beat, length, swap, plan.crossmixVariation, inFx)
+      if (style.entersAtEnd) crossfadeStunt(style, beat, length, swap, plan.crossmixVariation, outFx, inFx, held)
       if (plan.midSwap) {
         style.yieldVocals(CrossmixRole.Outgoing, beat, length, swap, YIELD, outFx)
         style.yieldVocals(CrossmixRole.Incoming, beat, length, swap, YIELD, inFx)
@@ -1286,7 +1323,7 @@ object BlendRenderer {
       outFx.gain *= headroom(outGain, inFx.gain)
       inFx.gain *= headroom(inFx.gain, outGain)
       if (outFx.gain > AUDIBLE && inFx.gain > AUDIBLE && beat < length) both += n
-      val alone = beat > length + 2 && !outSide.ringing && outSide.peak < 1e-4f
+      val alone = aloneFrom < total || (beat > length + 2 && !outSide.ringing && outSide.peak < 1e-4f)
       for (i in 0 until n) {
         val idx = k + i
         a[i * 2] = if (idx < tlFrames) tl[idx * 2] else 0f
@@ -1301,14 +1338,15 @@ object BlendRenderer {
         }
       }
       if (alone) {
+        if (aloneFrom == total) aloneFrom = k
         for (i in 0 until n * 2) pcm[k * 2 + i] += b[i]
       } else {
-        outSide.process(a, 0, pcm, k * 2, n, outFx, beat, beatFrames, inSide.peak)
-        inSide.process(b, 0, pcm, k * 2, n, inFx, beat, beatFrames, outSide.peak)
+        outSide.process(a, 0, pcm, k * 2, n, outFx, beat, beatFrames)
+        inSide.process(b, 0, pcm, k * 2, n, inFx, beat, beatFrames)
       }
       k += n
     }
-    return both
+    return both to aloneFrom
   }
 
   /**
@@ -1334,6 +1372,8 @@ object BlendRenderer {
     rawEnd: Int = kT,
     /** The outgoing song's frame at buffer frame 0 (moved by the ride's length). */
     outStart: Long = src.outStartFrame,
+    /** The plan's own blend, not in time: a stunt of Yuma's that needs no beat match still plays. */
+    styleUnsynced: Boolean = false,
   ): RenderedBlend? {
     val rate = src.rate
     // The next song as far as it was decoded, at most the tail after the blend.
@@ -1352,9 +1392,14 @@ object BlendRenderer {
     val tlFrames = tl.size / 2
     var k = kT
     // Yuma's styles only once both songs are in time; a blend that fell back keeps its own curves.
-    val style = if (synced) plan.crossmix else null
+    // A stunt that needs no beat match plays on the plan's own geometry too (styleUnsynced).
+    val style = plan.crossmix?.takeIf { synced || (styleUnsynced && it.entersAtEnd && !it.needsBeatMatch) }
+    var limitTo = if (src.incLevel > 1f) total else kT + lFrames
     if (style != null) {
-      both = crossmix(src, plan, style, tl, pcm, kT, lFrames, total, incOffset)
+      val (b, aloneFrom) = crossmix(src, plan, style, tl, pcm, kT, lFrames, total, incOffset)
+      both = b
+      // the outgoing song's echoes and room ring past the blend: limited until they are out
+      if (aloneFrom > limitTo) limitTo = aloneFrom
       k = total
     }
     while (k < total) {
@@ -1406,7 +1451,7 @@ object BlendRenderer {
       k += n
     }
     // A next song raised (quieter than the outgoing one) may pass full scale alone: all of it then.
-    limit(pcm, kT, if (src.incLevel > 1f) total else kT + lFrames, rate)
+    limit(pcm, kT, limitTo, rate)
     // The next song unmixed from a little before the blend's end: the player is matched against it.
     val tailFrom = maxOf(src.incStartFrame, kT + lFrames - 2L * rate - incOffset)
     val tailOff = (tailFrom - src.incStartFrame).toInt()

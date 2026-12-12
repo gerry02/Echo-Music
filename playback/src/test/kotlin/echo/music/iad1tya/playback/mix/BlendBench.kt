@@ -47,7 +47,9 @@ class BlendBench {
     // One crossmix style for every club blend: -Pmix.style=<name> (YumaPlayer's, e.g. GateFade).
     // -Pmix.style=all: the pair once per style, into mixbench-out/blend as "<nn> <style>.wav".
     val styleArg = System.getProperty("mix.style")
-    val everyStyle = styleArg.equals("all", true)
+    // or a list: -Pmix.style=HighPassLift,EchoOut
+    val styleList = styleArg?.split(',')?.mapNotNull { n -> echo.music.iad1tya.playback.mix.styles.CrossmixStyle.entries.firstOrNull { it.name.equals(n.trim(), true) } }
+    val everyStyle = styleArg.equals("all", true) || (styleList?.size ?: 0) > 1
     AutomixPlanner.forcedStyle = styleArg?.let { n -> echo.music.iad1tya.playback.mix.styles.CrossmixStyle.entries.firstOrNull { it.name.equals(n, true) } }
     if (System.getProperty("mix.classify") == "true" && !dirs.isNullOrEmpty()) return classify(dirs)
     val maxPairs = System.getProperty("mix.pairs")?.toIntOrNull() ?: 40
@@ -94,7 +96,8 @@ class BlendBench {
         chosen
       }.take(maxPairs)
     val styles: List<echo.music.iad1tya.playback.mix.styles.CrossmixStyle?> =
-      if (everyStyle) echo.music.iad1tya.playback.mix.styles.CrossmixStyle.entries.toList() else listOf(AutomixPlanner.forcedStyle)
+      if (styleArg.equals("all", true)) echo.music.iad1tya.playback.mix.styles.CrossmixStyle.entries.toList()
+      else if (everyStyle) styleList!! else listOf(AutomixPlanner.forcedStyle)
     val runs = pairs.flatMap { p -> styles.map { p to it } }
     log("blend bench: ${pairs.size} pairs" + if (everyStyle) " x ${styles.size} styles" else "")
 

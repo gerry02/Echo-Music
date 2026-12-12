@@ -80,10 +80,9 @@ class StyleSide(private val rate: Int) {
   private var loopMarkBeat = Float.NaN
   private var deckFade = 1f
 
-  /** This side's recent peak (for the other side's share of the headroom) and how far it is turned down. */
+  /** This side's recent peak: the blend is over once the outgoing side's is gone. */
   var peak = 0f
     private set
-  private var duck = 1f
 
   private var gain = 0f
   private var lowBand = 1f
@@ -112,7 +111,7 @@ class StyleSide(private val rate: Int) {
   /**
    * [frames] interleaved stereo frames of [input] from [inOffset] (samples), played with [params]
    * at transition [beat], added into [output] from [outOffset]. [beatFrames] is the song's own beat
-   * (echo times, gates); [partner] the other side's [peak].
+   * (echo times, gates).
    */
   fun process(
     input: FloatArray,
@@ -123,7 +122,6 @@ class StyleSide(private val rate: Int) {
     params: FxParams,
     beat: Float,
     beatFrames: Double,
-    partner: Float,
   ) {
     if (!started) {
       // first block: start the glides where the style is, so nothing sweeps in from defaults
@@ -357,23 +355,29 @@ class StyleSide(private val rate: Int) {
         mixR *= sin(angle) * SQRT2
       }
 
-      // the two songs are summed after this, so each side keeps the pair under the ceiling, tails included
+      // No level of its own here: the renderer limits the two songs summed (Yuma's joint limiter
+      // turned a lone song down too, and the player then took over a step louder).
       val level = max(abs(mixL), abs(mixR))
       if (!level.isNaN()) peak += (level - peak) * (if (level > peak) attack else release)
-      val together = sqrt(peak * peak + partner * partner)
-      val want = if (together > CEILING) CEILING / together else 1f
-      duck += (want - duck) * (if (want < duck) attack else release)
-      mixL *= duck
-      mixR *= duck
 
       if (mixL.isNaN() || mixR.isNaN()) { mixL = 0f; mixR = 0f }
-      output[outOffset + i * 2] += limit(mixL)
-      output[outOffset + i * 2 + 1] += limit(mixR)
+      output[outOffset + i * 2] += mixL
+      output[outOffset + i * 2 + 1] += mixR
     }
     // faded all the way out: off, and fresh for the next time it's wanted
     if (bassCutOn && !bassCutWanted && bassCutMix <= 0f) {
       bassCutOn = false
       for (f in arrayOf(bassCutL1, bassCutL2, bassCutR1, bassCutR2)) f.clear()
+    }
+  }
+
+  /** The song's [frames] frames before the blend, into the deck's memory: a loop or a spin-back reaches back into them. */
+  fun prime(input: FloatArray, inOffset: Int, frames: Int) {
+    for (i in 0 until frames) {
+      val w = (writeHead and historyMask.toLong()).toInt()
+      historyL[w] = input[inOffset + i * 2]
+      historyR[w] = input[inOffset + i * 2 + 1]
+      writeHead++
     }
   }
 
@@ -433,15 +437,6 @@ class StyleSide(private val rate: Int) {
   }
 
   private fun frac(x: Float): Float = x - floor(x)
-
-  /** transparent below -1 dBFS, a smooth knee above: summed tails never clip */
-  private fun limit(x: Float): Float {
-    val a = abs(x)
-    if (a <= KNEE) return x
-    val over = (a - KNEE) / (1f - KNEE)
-    val shaped = KNEE + (1f - KNEE) * (over / (1f + over))
-    return if (x < 0f) -shaped else shaped
-  }
 
   /** a topology-preserving state-variable filter: stays stable while its cutoff sweeps */
   private class Svf {
@@ -556,9 +551,6 @@ class StyleSide(private val rate: Int) {
     const val BLOCK = 32
     private const val HISTORY_SECONDS = 8
     private const val MAX_ECHO_SECONDS = 2.5f
-    private const val KNEE = 0.89f
-    // where the joint limiter holds the two songs together, a little under the soft knee
-    private const val CEILING = 0.85f
     // the bass cut rides from out of the way (20 hz) to where the kick and bass line end (200 hz)
     private const val BASS_CUT_FROM_HZ = 20f
     private const val BASS_CUT_TO_HZ = 200f

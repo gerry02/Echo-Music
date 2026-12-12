@@ -80,12 +80,10 @@ class BlendLengthTest {
 
   @Test
   fun byDefaultTheRecipeChangesFromPairToPairAndFitsTheBlend() {
-    val sweeps = HashSet<Int>()
     val swaps = HashSet<Float>()
     val styles = HashSet<CrossmixStyle>()
     val lengths = HashSet<Long>()
     var ours = 0
-    var echoes = 0
     for (k in 0 until 120) {
       val out = track(250_000L + k * 500L)
       val p = AutomixPlanner.plan(out, track(), positionMs = 60_000, fadeMs = 8_000, tailRoomMs = 7_000, length = Length.LONG)!!
@@ -99,23 +97,21 @@ class BlendLengthTest {
         assertTrue("$style", style.use != StyleUse.Lift && style.use != StyleUse.Fall)
         assertEquals(0, p.sweep)
         assertEquals(AutomixPlanner.Fx.NONE, p.fx)
-        if (style.entersAtEnd) assertEquals(1f, p.bassSwapAt, 0f) else assertTrue("$style $beats", beats in style.lengths.min()..style.lengths.max() * 2)
+        if (style.entersAtEnd) assertTrue("$style", p.crossmixBeats in style.lengths) else assertTrue("$style $beats", beats in style.lengths.min()..style.lengths.max() * 2)
         continue
       }
       ours++
-      if (beats >= 32) assertTrue("${p.sweep}", p.sweep in 0..6) else assertTrue("${p.sweep}", p.sweep in setOf(0, 3, 4, 6))
+      // Ours is the plain bass swap now: the filters and echoes come with Yuma's styles.
+      assertEquals(0, p.sweep)
+      assertEquals(AutomixPlanner.Fx.NONE, p.fx)
       // The swap never longer than half the blend.
       assertTrue("${p.swapBeats} in $beats", p.swapBeats * 2 <= beats / 2)
-      sweeps += p.sweep
       swaps += p.swapBeats
-      if (p.fx == AutomixPlanner.Fx.ECHO) echoes++
     }
     assertTrue("$styles", styles.size >= 8)
     assertTrue("$ours", ours in 10..60)
-    assertTrue("$sweeps", sweeps.size >= 3)
     assertTrue("$swaps", swaps.size >= 2)
     assertTrue("$lengths", lengths.size >= 2)
-    assertTrue("$echoes of $ours", echoes <= ours / 2)
   }
 
   @Test
@@ -130,11 +126,15 @@ class BlendLengthTest {
         AutomixPlanner.forcedStyle = style
         val p = plan(Length.LONG)
         assertEquals(style, p.crossmix)
-        val beats = Math.round(1f / p.beatFraction)
-        assertTrue("$style $beats", beats in style.lengths)
-        val handBase = base.triggerMs + base.overlapMs * base.bassSwapAt
-        assertEquals("$style", handBase.toDouble(), (p.triggerMs + p.overlapMs).toDouble(), 2.0)
-        assertTrue("$style", p.incomingStartMs >= 0)
+        // The blend keeps its length and place (put in time over all of it); the stunt fits before the hand-over.
+        assertEquals("$style", base.triggerMs, p.triggerMs)
+        assertEquals("$style", base.overlapMs, p.overlapMs)
+        // The next song lands on full power (a drop or a full section), never in its intro.
+        val land = p.incomingStartMs + Math.round(1f / p.beatFraction) * p.bassSwapAt * 500.0
+        assertTrue("$style lands at $land", sections.any { (it.kind == Kind.DROP || it.kind == Kind.BODY) && kotlin.math.abs(it.startMs - land) < 2.0 })
+        assertEquals("$style", base.bassSwapAt, p.bassSwapAt, 0f)
+        assertTrue("$style ${p.crossmixBeats}", p.crossmixBeats in style.lengths)
+        assertTrue("$style ${p.crossmixBeats}", p.crossmixBeats <= Math.round(1f / p.beatFraction) * p.bassSwapAt)
       }
     } finally {
       AutomixPlanner.forcedStyle = null
