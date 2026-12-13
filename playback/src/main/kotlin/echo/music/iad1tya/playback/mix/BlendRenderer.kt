@@ -94,8 +94,8 @@ class RenderedBlend(
  * 2. The beats of both are found on those exact samples (Beat This!) and their tempos fitted over
  *    the blend. The next song is never stretched: the outgoing one is brought to its tempo (at most
  *    [MAX_STRETCH] off; beyond that, or with no clear beat, a transition that needs no common beat).
- *    The stretch places every frame within [STRETCH_TOLERANCE_MS] of its computed place, so the
- *    outgoing song's beats in the render are known by arithmetic.
+ *    It is played faster or slower like a record ([Varispeed]), sample by sample, so its beats in
+ *    the render are known by arithmetic.
  * 3. The next song is placed by sample arithmetic on the two beat lists, then to the millisecond on
  *    the kicks.
  * 4. The render is checked segment by segment (kicks, else the whole band, else Beat This! on the
@@ -141,17 +141,6 @@ object BlendRenderer {
   const val TARGET_MAX_MS = 20.0
   private const val ANALYSIS_RATE = 22_050
   private const val CHECK_RATE = 16_000
-  /**
-   * How far a frame of the stretched song may sit from its place, in the blend and in the ride
-   * before it, and how much it is drawn back there (see [TimeStretcher]). 3 ms with no draw left a
-   * frame in four badly joined (likeness under 0.8 on ten songs, techno and rap): a bass note
-   * needs up to a cycle, 10-20 ms, to follow on from itself, and the outgoing song crackled in the
-   * seconds before the mix. Now 3 in 100 in the ride, where it plays alone. In the blend the place
-   * comes first: at 10 ms there two blends of nine lost the lock (their grid read 0.1-0.2 % off).
-   */
-  private const val STRETCH_TOLERANCE_MS = 4.0
-  private const val RIDE_TOLERANCE_MS = 16.0
-  private const val STRETCH_CENTRING = 0.4
   private const val BLOCK = 64
   private const val TRIES = 5
   private const val AUDIBLE = 0.1f
@@ -812,48 +801,21 @@ object BlendRenderer {
   }
 
 
-  /** The outgoing song on the output's timeline: untouched to the trigger, then at [r]. */
   /**
    * [outgoingTimeline] with the tempo ridden from 1 to [r] over the [rampIn] song frames before the
    * trigger, which still lands on buffer frame [kT]. Returns the buffer and the ride's length in it;
    * the untouched part before is moved by the difference (its first frames, when the ride is shorter
    * than the song frames it read, are silence: the player is matched later on).
    */
-  private fun rampedTimeline(src: BlendSources, kT: Int, r: Double, after: Int, rampIn: Int): Pair<FloatArray, Int> {
-    if (rampIn <= 0) return outgoingTimeline(src, kT, r, after) to 0
-    // The ride, rendered first on its own: the speed follows where the stretcher reads (its nominal
-    // input position), and the output frame where that reaches the trigger is where the ride ends.
+  internal fun rampedTimeline(src: BlendSources, kT: Int, r: Double, after: Int, rampIn: Int): Pair<FloatArray, Int> {
+    if (rampIn <= 0 || abs(r - 1) < 1e-9) return outgoingTimeline(src, kT, r, after) to 0
+    // The speed grows evenly with the song frames read, 1 to r: that makes the position read an
+    // exponential of the output frame, r at the trigger, and the ride this long in the output.
+    val g = (r - 1) / rampIn
     val from = kT - rampIn
-    val stretcher = TimeStretcher(2, src.rate, from.toLong(), RIDE_TOLERANCE_MS, STRETCH_CENTRING)
-    val maxOut = rampIn + after + src.rate
-    var y = FloatArray(maxOut * 2)
-    var produced = 0
-    var fed = from
-    var rampOut = -1
-    while (fed < src.outFrames && produced < maxOut) {
-      val nominal = stretcher.nominalInputPosition
-      val x = ((nominal - from) / rampIn).coerceIn(0.0, 1.0)
-      stretcher.speed = 1 + (r - 1) * x
-      if (x >= 1) stretcher.tolerate(STRETCH_TOLERANCE_MS)
-      val n = minOf(256, src.outFrames - fed)
-      val before = produced
-      val chunk = stretcher.process(src.out, fed * 2, n)
-      fed += n
-      val k = minOf(chunk.size / 2, maxOut - produced)
-      System.arraycopy(chunk, 0, y, produced * 2, k * 2)
-      produced += k
-      if (rampOut < 0 && stretcher.nominalInputPosition >= kT && produced > before) {
-        // Where between this chunk's first and last output frame the nominal position crossed kT.
-        val after0 = stretcher.nominalInputPosition
-        val back = (after0 - kT) / stretcher.speed
-        rampOut = (produced - back).roundToInt().coerceIn(before, produced)
-      }
-      if (rampOut >= 0 && produced - rampOut >= after) break
-    }
-    if (rampOut < 0) return outgoingTimeline(src, kT, r, after) to 0
+    val rampOut = (ln(r) / g).roundToInt()
     val shift = rampOut - rampIn
-    val total = kT + after
-    val tl = FloatArray(total * 2)
+    val tl = FloatArray((kT + after) * 2)
     val rideStart = kT - rampOut
     for (j in 0 until rideStart) {
       val sIdx = j + shift
@@ -861,11 +823,12 @@ object BlendRenderer {
       tl[j * 2] = src.out[sIdx * 2]
       tl[j * 2 + 1] = src.out[sIdx * 2 + 1]
     }
-    val n = minOf(produced, total - rideStart)
-    System.arraycopy(y, 0, tl, rideStart * 2, n * 2)
+    for (j in rideStart until kT) Varispeed.frame(src.out, from + (r * kotlin.math.exp(g * (j - kT)) - 1) / g, tl, j)
+    for (j in kT until kT + after) Varispeed.frame(src.out, kT + (j - kT) * r, tl, j)
     return tl to rampOut
   }
 
+  /** The outgoing song on the output's timeline: untouched to the trigger, then at [r]. */
   private fun outgoingTimeline(src: BlendSources, kT: Int, r: Double, after: Int): FloatArray {
     val total = kT + after
     val tl = FloatArray(total * 2)
@@ -875,17 +838,7 @@ object BlendRenderer {
       if (n > 0) System.arraycopy(src.out, kT * 2, tl, kT * 2, n * 2)
       return tl
     }
-    val stretcher = TimeStretcher(2, src.rate, 0L, STRETCH_TOLERANCE_MS, STRETCH_CENTRING).also { it.speed = r }
-    var produced = 0
-    var fed = kT
-    while (produced < after && fed < src.outFrames) {
-      val n = minOf(4_096, src.outFrames - fed)
-      val y = stretcher.process(src.out, fed * 2, n)
-      fed += n
-      val k = minOf(y.size / 2, after - produced)
-      System.arraycopy(y, 0, tl, (kT + produced) * 2, k * 2)
-      produced += k
-    }
+    for (j in kT until total) Varispeed.frame(src.out, kT + (j - kT) * r, tl, j)
     return tl
   }
 

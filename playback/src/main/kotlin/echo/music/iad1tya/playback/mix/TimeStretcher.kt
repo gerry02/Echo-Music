@@ -25,27 +25,14 @@ class TimeStretcher(
    * computed place (its beats are lined up by arithmetic on those places).
    */
   toleranceMs: Double = 10.0,
-  /**
-   * How much a frame is drawn to its place (0: not at all): what a frame at the edge of the
-   * tolerance loses of its likeness (0..1). Without it frames follow on from each other until the
-   * tempo has carried them to the edge, and the cut falls wherever that is, on a kick as well;
-   * with it the cut is made before, where the sound lets it through, and the beats stay closer.
-   */
-  private val centring: Double = 0.0,
 ) {
   private val frameLen = ((sampleRate * 0.040).toInt() / 2) * 2
   private val hop = frameLen / 2
-  private val sampleRate = sampleRate
-  private var tolerance = (sampleRate * toleranceMs / 1000.0).toInt()
+  private val tolerance = (sampleRate * toleranceMs / 1000.0).toInt()
   private val window = FloatArray(frameLen) { i -> (0.5 - 0.5 * cos(2 * PI * i / frameLen)).toFloat() }
 
   /** Input frames per output frame: above 1 plays faster. */
   var speed = 1.0
-
-  /** Changes the tolerance from here on. */
-  fun tolerate(ms: Double) {
-    tolerance = (sampleRate * ms / 1000.0).toInt()
-  }
 
   /** Frames follow on without search (see the class doc); set at speed 1 to hand over. */
   var exact = false
@@ -119,22 +106,12 @@ class TimeStretcher(
   private fun bestStart(natural: Long, from: Long, to: Long): Long {
     if (to <= from) return from
     val ref = mono(natural, hop)
-    val middle = nominal
-    fun refNorm(stride: Int): Double {
-      var e = 1e-9
-      for (i in 0 until hop step stride) e += ref[i] * ref[i]
-      return sqrt(e)
-    }
-    val norm4 = refNorm(4)
-    val norm1 = refNorm(1)
-    // (with no centring the likeness alone decides, whatever its scale)
-    fun draw(at: Long): Double = if (centring == 0.0) 0.0 else ((at - middle) / tolerance.coerceAtLeast(1)).let { centring * it * it }
     var best = from
     var bestScore = Double.NEGATIVE_INFINITY
     // Coarse, on every 4th frame, then refined around the best.
     var p = from
     while (p <= to) {
-      val score = similarity(ref, p, 4) / norm4 - draw(p)
+      val score = similarity(ref, p, 4)
       if (score > bestScore) {
         bestScore = score
         best = p
@@ -144,7 +121,7 @@ class TimeStretcher(
     val coarse = best
     bestScore = Double.NEGATIVE_INFINITY
     for (q in maxOf(from, coarse - 3)..minOf(to, coarse + 3)) {
-      val score = similarity(ref, q, 1) / norm1 - draw(q)
+      val score = similarity(ref, q, 1)
       if (score > bestScore) {
         bestScore = score
         best = q
