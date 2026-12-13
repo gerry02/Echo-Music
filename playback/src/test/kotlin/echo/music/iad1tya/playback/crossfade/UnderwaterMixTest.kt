@@ -72,6 +72,27 @@ class UnderwaterMixTest {
     }
   }
 
+  /** The verse starts with its part (17 s), though the voice is only sure later (21.2 s). */
+  @Test
+  fun theNextSongTakesOverWhereItsVerseStarts() {
+    val next = song(125f, 21_200, 160_000, 171_000).copy(
+      parts = listOf(0L to 17_000L, 17_000L to 32_000L, 32_000L to 171_000L).map { (a, b) -> echo.music.iad1tya.playback.audio.SongStructure.Part(a, b, 50) },
+    )
+    val p = plan(song(63.63f, 5_000, 126_390, 139_861), next)
+    assertEquals(p.reason, 17_000f, landIn(p), 1_100f)
+  }
+
+  /** Sings to its very end: left on the last change of part that fits, not inside the part. */
+  @Test
+  fun aSongThatSingsToItsEndIsLeftOnAChangeOfPart() {
+    val chorus = 250L + 70 * 2_667
+    val parts = listOf(0L to 160_000L, 160_000L to chorus, chorus to 200_000L).map { (a, b) -> echo.music.iad1tya.playback.audio.SongStructure.Part(a, b, 80) }
+    for (next in listOf(near, far)) {
+      val p = plan(song(90f, 10_000, 199_000).copy(parts = parts), next)
+      assertEquals(p.reason, chorus.toFloat(), p.triggerMs + p.bassSwapAt * p.overlapMs, 900f)
+    }
+  }
+
   /** A switch on a change of part, not on a round bar inside the verse. */
   @Test
   fun aChangeOfPartWinsOverAnyOtherBar() {

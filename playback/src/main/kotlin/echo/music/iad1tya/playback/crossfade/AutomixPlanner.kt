@@ -849,8 +849,11 @@ object AutomixPlanner {
   ): Plan? {
     val outPeriod = out.periodMs
     val outBar = outPeriod * 4
-    val inPeriod = incoming.periodMs
-    val inBar = inPeriod * 4
+    // A beat of the blend in the next song: two of its own (or half of one) when the two are counted
+    // an octave apart. "Mambolosco" at 64 over "Icy Subzero" at 125 was counted on 480 ms beats over
+    // a blend of 943 ms ones, and the next song took over 6 s into its first verse.
+    val inPeriod = incoming.periodMs * Math.pow(2.0, Math.round(Math.log(outPeriod / incoming.periodMs) / Math.log(2.0)).toDouble())
+    val inBar = incoming.periodMs * 4
     val audibleEnd = out.audibleEndMs
     val hardEnd = (out.durationMs - END_MARGIN_MS - tailRoomMs).toDouble()
 
@@ -1327,7 +1330,13 @@ object AutomixPlanner {
       if (!incoming.hasBeat) t else snapDown(t + bar / 4, incoming.headBars, bar).let { if (it < start - 1) it + bar else it }
     val deepest = minOf(UNDERWATER_DEEPEST_MS, incoming.durationMs * 0.4)
     val line = incoming.firstVocalMs?.takeIf { it < BeatAnalyzer.VOICE_HEAD_MS - 1_000 }?.toDouble()
-    if (line != null && line <= LATE_VOCAL_MS) return barAt(line)
+    if (line != null && line <= LATE_VOCAL_MS) {
+      // A part that starts just before it is where the verse does: the first words over an intro's
+      // sounds are often missed ("Icy Subzero": its verse and its beat come in at 17 s, the voice is
+      // sure from 21.2 s, and the switch there fell inside the verse).
+      val part = incoming.parts?.lastOrNull { it.startMs >= start + 8_000 && it.startMs <= line && it.startMs >= line - PART_BEFORE_LINE_MS }
+      return if (part == null) barAt(line) else if (incoming.hasBeat) snapNearest(part.startMs.toDouble(), incoming.headBars, bar) else part.startMs.toDouble()
+    }
     val power = incoming.sections
       ?.firstOrNull { (it.kind == SongStructure.Kind.DROP || it.kind == SongStructure.Kind.BODY) && it.startMs >= start + 8_000 }
       ?.startMs?.toDouble()
@@ -1343,7 +1352,7 @@ object AutomixPlanner {
    * - while the outgoing song still sings it is left nearly clear and full, the next one only hinted
    *   under it: the verse is heard out, and the going under starts as its last line ends;
    * - one bass at a time: swapped over a beat at the switch. At different tempos two beats would
-   *   fight, so the outgoing song gives up its kick and bass shortly before it, as the next one's
+   *   fight, so the outgoing song gives up its kick and bass in the bar before it, as the next one's
    *   middle opens.
    */
   fun underwaterMix(plan: Plan, p: Float): Mix {
@@ -1373,7 +1382,7 @@ object AutomixPlanner {
     return Mix(
       outGain = 1f + (outGain - 1f) * eased,
       inGain = (if (silentFrom > 0.2f) 0.5f * along(0f, 0.25f) + 0.3f * under(0f, 0.3f) else 0.8f * along(0f, 0.25f)) + 0.2f * between(c - 2 * beat, c),
-      outBassCut = maxOf(swap, if (apart) under(0.7f, 0.95f) else 0f),
+      outBassCut = maxOf(swap, if (apart) between(c - 4 * beat, c - beat) * eased else 0f),
       inBassCut = 1f - swap,
       outLowPass = (0.55f * under(0.05f, 0.7f) + 0.2f * after + 0.15f * tail) * eased,
       inHighPass = inThin * (1f - openBy),
@@ -1894,6 +1903,8 @@ object AutomixPlanner {
   private const val UNDERWATER_ROOM_MS = 4_000L
   /** A first line past this gives way to the drop before it; nothing past the deepest is a cue. */
   private const val LATE_VOCAL_MS = 30_000L
+  /** A part starting this much before the first line at most starts with it. */
+  private const val PART_BEFORE_LINE_MS = 4_500L
   private const val UNDERWATER_DEEPEST_MS = 60_000.0
   /** A beat longer than this (under 86 bpm) is counted at half time. */
   private const val SLOW_BEAT_MS = 700.0
