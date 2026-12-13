@@ -255,8 +255,12 @@ object AutomixPlanner {
     val flavour: Flavour = Flavour.NONE,
     /** The club blend's curves (see clubBlend). */
     val club: Boolean = false,
-    /** YumaPlayer's "underwater" curves (see underwater and underwaterMix): a sung song's exit. */
+    /** The long hand-over under the next song's intro (see underwater and underwaterMix): a sung song's exit. */
     val underwater: Boolean = false,
+    /** Where in the overlap the outgoing song stops singing (0: before it): [underwaterMix] leaves it clear until there. */
+    val lineEndsAt: Float = 0f,
+    /** One of the two songs sings: a blend that cannot be put in time goes [underwater], not to an echo cut. */
+    val sung: Boolean = false,
     /** YumaPlayer's plain fade (see fadeOut and fadeMix): two songs whose tempos are apart. */
     val fade: Boolean = false,
     /** The slow filter of a long club blend (see [clubSweep]): 0 none. */
@@ -329,8 +333,7 @@ object AutomixPlanner {
    * The length the listener asked for (Smart Crossmix's Short / Medium / Long), a target: the
    * longest that fits up to it is planned. Medium is the planner's own default.
    * - club blend (B): 16 / 32 / 64 beats;
-   * - underwater hand-over (A): 8 / 16 / 32 beats beat-matched (within 8 / 16 / 24 s), 8.5 s at
-   *   most when not (two beats apart);
+   * - underwater hand-over (A): up to 10 / 18 / 28 s with both songs heard, in time or not;
    * - fade (C): 6 / 9 / 12 s.
    */
   enum class Length { SHORT, MEDIUM, LONG }
@@ -509,12 +512,12 @@ object AutomixPlanner {
       val ratio = if (beats) unstretched(foldRatio(out.bpm / incoming.bpm)) else 1f
       val close = beatSync && beats && abs(ratio - 1f) <= MAX_TEMPO_CHANGE
       val clubPair = out.dance && incoming.dance
-      if (out.sung && !clubPair) underwater(out, incoming, earliest, beatSync, tailRoomMs)?.let { return it }
+      if (out.sung && !clubPair) underwater(out, incoming, earliest, beatSync)?.let { return it }
       if (close && out.sections != null) clubBlend(out, incoming, ratio, earliest)?.let { return it.copy(reason = "${it.reason}: no voices over each other") }
-      if (out.sung) underwater(out, incoming, earliest, beatSync, tailRoomMs)?.let { return it }
+      if (out.sung || incoming.sung) underwater(out, incoming, earliest, beatSync)?.let { return it }
       // No sections known (or no club line left, after a seek near the end): the blend placed from
       // the outro mark, shrunk in whole bars to what is left.
-      if (close) beatMatch(out, incoming, ratio, earliest, tailRoomMs)?.let { return it }
+      if (close) beatMatch(out, incoming, ratio, earliest, tailRoomMs)?.let { return it.copy(sung = out.sung || incoming.sung) }
       if (beats) fadeOut(out, incoming, earliest, tailRoomMs)?.let { return it }
     }
     // No beat, or no next song: the plain fade over the user's crossfade length.
@@ -1187,54 +1190,54 @@ object AutomixPlanner {
   }
 
   /**
-   * A sung song's exit, as YumaPlayer (GPL-3.0, CrossmixPlanner exitScore) places it: the whole
-   * hand-over within the last 30 s of its music, leaving at most 12 s of it unplayed, on the bar
-   * scored best:
-   * - the hand-over (the middle, where the basses swap) on a phrase line: 8 bars 0.9, 4 bars 0.54,
-   *   2 bars 0.22 (bars counted from the section start before it);
-   * - the music dropping away there (an outro starting): + 0.6 x the energy drop;
-   * - each second of music left unplayed past 4 s: - 0.06;
-   * - the last line still being sung there: - 0.35; it just ended (within 2.5 s): + 0.15;
-   * - the outgoing voice still on once the next song is up, while that one sings: - 0.5.
-   * A change between two parts (verse, chorus) counts as an 8-bar line. It ends the player's
-   * hand-over room before the music does.
-   * The longest of 16, 12, 8 beats within 16 s (8.5 s not beat-matched), or 8 s without a beat; the
-   * next song from its first bar,
-   * at the outgoing tempo when the two are close (beat-matched), else at its own.
-   * Curves: [underwaterMix]. Null when nothing fits.
+   * A song that sings handed over to the next one (family A), the way the listener asked for it:
+   * both heard together for long, the outgoing one filtered under the next one's instrumental
+   * opening, and the switch for good as the next one starts to sing. Built backwards from there:
+   * - the cue in the next song: the bar its first line starts on; a line later than [LATE_VOCAL_MS]
+   *   (or none heard) gives way to its first drop or full section before it;
+   * - the hand-over in the outgoing song: the best bar of its last 30 s, scored on the phrase line
+   *   (8 bars 0.9, 4 bars 0.54, 2 bars 0.22; a change between two parts counts as one), on the
+   *   music dropping away there, on the seconds left unplayed (past 4 s), and above all on its last
+   *   line being over, so the two voices do not meet;
+   * - before it, as much overlap as the length preset asks (10 / 18 / 28 s) and the next song has
+   *   before its line: an early line shortens it;
+   * - after it, one bar of the outgoing song fading; more, up to the same length, when the overlap
+   *   before came out short and the outgoing song has stopped singing.
+   * The next song is never stretched (the render rides the outgoing one), so nothing has to ease
+   * back after the blend: only the player's hand-over needs room. Asking for the easing's room left
+   * no bar at all on a 64 bpm song, which then went to an echo cut. Null when nothing fits.
    */
-  private fun underwater(out: Track, incoming: Track, earliest: Long, beatSync: Boolean, tailRoomMs: Long): Plan? {
+  private fun underwater(out: Track, incoming: Track, earliest: Long, beatSync: Boolean): Plan? {
     val matched = beatSync && out.hasBeat && incoming.hasBeat
     val ratio = if (matched) unstretched(foldRatio(out.bpm / incoming.bpm)) else 1f
     val locked = matched && abs(ratio - 1f) <= MAX_TEMPO_CHANGE
-    val p = out.periodMs
-    val bar = 4 * p
-    // The longest whole bars that fit up to the listener's length: within 16 s beat-matched (8 s
-    // short, 24 s long), 8.5 s not (as Yuma keeps an unmatched overlap, two beats apart).
-    val (most, lockedCap) =
-      when (blendLength) {
-        Length.SHORT -> 8 to 8_000.0
-        Length.MEDIUM -> 16 to UNDERWATER_MAX_MS
-        Length.LONG -> 32 to 24_000.0
-      }
-    val cap = if (locked) lockedCap else UNDERWATER_UNMATCHED_MS
-    val beats = if (out.hasBeat) (listOf(32, 24, 16, 12, 8).filter { it <= most }.firstOrNull { it * p <= cap } ?: 8) else 0
-    val len = if (beats > 0) beats * p else UNDERWATER_PLAIN_MS
+    val speed = if (locked) ratio else 1f
+    val p = if (out.hasBeat) out.periodMs else 500.0
+    val bar = barOf(p)
+    val inBar = barOf(incoming.periodMs)
+    val target = when (blendLength) { Length.SHORT -> 10_000.0; Length.MEDIUM -> 18_000.0; Length.LONG -> 28_000.0 }
+
+    val inStart = (incoming.trustedFirstSoundMs ?: 0L).toDouble()
+    val cue = underwaterCue(incoming, inStart, inBar, target * speed)
+    val intro = (cue - inStart).coerceAtLeast(0.0) / speed
+
     val end = out.audibleEndMs
-    // The player takes over after the blend: it ends that much before the music does.
-    val limit = end - roomAfter(if (locked) ratio else 1f, tailRoomMs)
-    val from = maxOf(earliest.toDouble(), end - UNDERWATER_WINDOW_MS)
-    val starts =
-      if (out.hasBeat) generateSequence(snapUp(from, out.tailBars, bar)) { it + bar }.takeWhile { it + len <= limit }.toList()
-      else generateSequence(from) { it + 1_000.0 }.takeWhile { it + len <= limit }.toList()
+    val limit = minOf(end - HANDOVER_ROOM_MS, (out.durationMs - UNDERWATER_ROOM_MS).toDouble()) - END_MARGIN_MS
+    val from = maxOf(earliest.toDouble(), end - maxOf(UNDERWATER_WINDOW_MS, target + 12_000.0))
     val sections = out.sections.orEmpty()
     val lastLine = out.lastVocalMs?.takeIf { it > out.durationMs - BeatAnalyzer.VOICE_TAIL_MS + 1_000 }?.toDouble()
     fun energyAt(t: Double) = sections.firstOrNull { t >= it.startMs && t < it.endMs }?.energy?.div(100.0)
     // A change between two parts (a verse ending, a chorus starting) counts as a phrase line: the
     // user heard exits in the middle of verses.
-    val partEnds = out.parts?.dropLast(1)?.map { it.endMs.toDouble() }.orEmpty()
+    val parts = out.parts.orEmpty()
     fun phrase(swap: Double): Double {
-      if (partEnds.any { abs(it - swap) <= bar / 3 }) return 1.0
+      if (parts.dropLast(1).any { abs(it.endMs - swap) <= bar / 3 }) return 1.0
+      // Inside a verse or a chorus, however round the bar: worth half a change of part.
+      parts.firstOrNull { swap > it.startMs && swap < it.endMs }?.let { part ->
+        val k = Math.round((swap - part.startMs) / bar).toInt()
+        val onIt = abs(swap - (part.startMs + k * bar)) <= bar / 3
+        return if (!onIt) 0.0 else if (k % 8 == 0) 0.5 else if (k % 4 == 0) 0.3 else 0.0
+      }
       if (!out.hasBeat) return 0.0
       val lineStart = sections.lastOrNull { it.startMs <= swap + bar / 3 }?.startMs?.toDouble() ?: out.tailBars
       val k = Math.round((swap - lineStart) / bar).toInt()
@@ -1246,73 +1249,136 @@ object AutomixPlanner {
         else -> 0.0
       }
     }
-    val inFirstBar =
-      if (incoming.hasBeat) snapUp((incoming.trustedFirstSoundMs ?: 0L).toDouble(), incoming.headBars, incoming.periodMs * 4)
-      else (incoming.trustedFirstSoundMs ?: 0L).toDouble()
-    // The next song's first line, where one was heard, within what the blend plays of it.
-    val inSings = incoming.firstVocalMs?.let { it < BeatAnalyzer.VOICE_HEAD_MS - 1_000 && it < inFirstBar + len } == true
-    fun score(start: Double): Double? {
-      val skipped = (end - (start + len)) / 1000
-      if (skipped > 12) return null
-      val swap = start + len / 2
-      val drop = ((energyAt(swap - 3_000) ?: 0.0) - (energyAt(swap + 3_000) ?: 0.0)).coerceIn(-0.3, 0.5)
-      val lyric = lastLine?.let { line -> if (swap < line - 200) -0.35 else if (swap - line in 0.0..2_500.0) 0.15 else 0.0 } ?: 0.0
-      // Two voices at once (Yuma's vocal clash): the outgoing one still singing once the next song
-      // is up (from 30 %) while that one sings within the blend.
-      val clash = if (inSings && lastLine != null && lastLine > start + 0.3 * len) -0.5 else 0.0
-      return phrase(swap) * 0.9 - maxOf(0.0, skipped - 4) * 0.06 + drop * 0.6 + lyric + clash
+    val inSings = incoming.firstVocalMs?.let { it < BeatAnalyzer.VOICE_HEAD_MS - 1_000 && it < cue + 8_000 } == true
+
+    class Spot(val swap: Double, val before: Double, val after: Double, val score: Double)
+    // In half bars before the hand-over and after it; four whole beats in all (the render's count).
+    val step = bar / 2
+    val mostBefore = floor(minOf(target, intro) / step + 1e-6).toInt()
+    fun best(maxSkippedS: Double, afterLine: Boolean, least: Double = UNDERWATER_LEAST_MS, leastBefore: Double = 0.0): Spot? {
+      var found: Spot? = null
+      var swap = if (out.hasBeat) snapUp(from, out.tailBars, bar) else from
+      while (swap <= limit) {
+        if (afterLine && lastLine != null && swap < lastLine - 200) {
+          swap += if (out.hasBeat) bar else 1_000.0
+          continue
+        }
+        // The outgoing song is done singing here (known, not just not measured).
+        val quiet = out.lastVocalMs != null && (lastLine == null || lastLine <= swap + p)
+        val lyric = lastLine?.let { line ->
+          if (swap < line - 200) (if (inSings) -0.8 else -0.35) else if (swap - line in 0.0..2_500.0) 0.15 else 0.0
+        } ?: 0.0
+        val drop = ((energyAt(swap - 3_000) ?: 0.0) - (energyAt(swap + 3_000) ?: 0.0)).coerceIn(-0.3, 0.5)
+        val base = phrase(swap) * 0.9 + drop * 0.6 + lyric
+        for (b in mostBefore downTo 0) {
+          val before = b * step
+          if (swap - before < from || before < leastBefore) continue
+          val mostAfter = if (quiet) maxOf(2, floor(minOf(target - before, UNDERWATER_TAIL_MS) / step).toInt()) else 2
+          for (a in mostAfter downTo 2) {
+            val after = a * step
+            val beats = (before + after) / p
+            if (abs(beats / 4 - Math.round(beats / 4)) > 1e-3 || before + after < least) continue
+            // Rendered at the next song's tempo, the blend lasts longer when that one is slower.
+            if (swap - before + (before + after) * maxOf(1f, speed) > limit) continue
+            val skipped = (end - (swap + after)) / 1000
+            if (skipped > maxSkippedS) continue
+            // The overlap before the hand-over is what was asked for; the one after only makes up for it.
+            val length = minOf(1.0, (before + 0.6 * (after - 2 * step)) / target)
+            val score = base + length - maxOf(0.0, skipped - 4) * 0.06
+            if (found == null || score > found.score + 1e-9) found = Spot(swap, before, after, score)
+          }
+        }
+        swap += if (out.hasBeat) bar else 1_000.0
+      }
+      return found
     }
-    val (start, _) = starts.mapNotNull { t -> score(t)?.let { t to it } }.maxByOrNull { it.second } ?: return null
-    val speed = if (locked) ratio else 1f
+    // Never in the middle of a verse: the switch waits for the last line, however much shorter the
+    // blend gets; only a song that sings to its very end is left on a change of part before it.
+    // The next song comes in under the outgoing one whenever it has an intro to do it with.
+    val under = minOf(target, intro) / 2 - step
+    val spot = best(12.0, true, leastBefore = under) ?: best(20.0, true, leastBefore = under) ?: best(12.0, true) ?: best(20.0, true) ?: best(20.0, true, least = bar) ?: best(20.0, false, least = bar) ?: return null
+    val len = spot.before + spot.after
     return Plan(
       style = if (locked) Style.BEAT_MATCH else Style.SMOOTH,
-      triggerMs = start.roundToLong(),
-      incomingStartMs = inFirstBar.roundToLong().coerceAtLeast(0L),
+      triggerMs = (spot.swap - spot.before).roundToLong(),
+      incomingStartMs = (cue - spot.before * speed).roundToLong().coerceAtLeast(0L),
       overlapMs = len.roundToLong(),
       incomingSpeed = speed,
-      restoreMs = if (speed == 1f) 0L else (RESTORE_BEATS * p).roundToLong(),
-      bassSwapAt = 0.5f,
-      beatFraction = if (beats > 0) 1f / beats else 0.05f,
+      restoreMs = 0L,
+      bassSwapAt = (spot.before / len).toFloat(),
+      beatFraction = (p / len).toFloat(),
       filters = true,
       underwater = true,
-      reason = "underwater hand-over ${if (beats > 0) "$beats beats" else "%.0f s".format(len / 1000)} in the last 30 s" +
-        if (locked) ", beat-matched" else ", at its own tempo",
+      sung = true,
+      lineEndsAt = lastLine?.let { ((it - spot.swap + spot.before) / len).toFloat().coerceIn(0f, (spot.before / len).toFloat()) } ?: 0f,
+      reason = "underwater %.0f s before the next song's %s (%.1f s), %.0f s after, ".format(java.util.Locale.US, spot.before / 1000, if (inSings) "first line" else "drop", cue / 1000, spot.after / 1000) +
+        (if (locked) "beat-matched" else "at its own tempo") +
+        (lastLine?.let { ", the switch %+.1f s from its last line".format(java.util.Locale.US, (spot.swap - it) / 1000) } ?: ""),
     )
   }
 
+  /** A bar in ms: a song counted at half time (over [SLOW_BEAT_MS] a beat) has two bars in four of its beats. */
+  private fun barOf(periodMs: Double): Double = if (periodMs > SLOW_BEAT_MS) 2 * periodMs else 4 * periodMs
+
+  /** Where the next song takes over for good (see [underwater]); [plain] after its start when nothing marks it. */
+  private fun underwaterCue(incoming: Track, start: Double, bar: Double, plain: Double): Double {
+    // The bar a moment belongs to: the one it is in, the next when it comes a beat before it (a pickup).
+    fun barAt(t: Double): Double =
+      if (!incoming.hasBeat) t else snapDown(t + bar / 4, incoming.headBars, bar).let { if (it < start - 1) it + bar else it }
+    val deepest = minOf(UNDERWATER_DEEPEST_MS, incoming.durationMs * 0.4)
+    val line = incoming.firstVocalMs?.takeIf { it < BeatAnalyzer.VOICE_HEAD_MS - 1_000 }?.toDouble()
+    if (line != null && line <= LATE_VOCAL_MS) return barAt(line)
+    val power = incoming.sections
+      ?.firstOrNull { (it.kind == SongStructure.Kind.DROP || it.kind == SongStructure.Kind.BODY) && it.startMs >= start + 8_000 }
+      ?.startMs?.toDouble()
+    return listOfNotNull(line, power).minOrNull()?.let { barAt(it) }?.takeIf { it <= deepest } ?: barAt(start + plain)
+  }
+
   /**
-   * YumaPlayer's (GPL-3.0, MusicServiceCrossfadeMath: Copyright (C) 2026 MuwMix) underwater
-   * hand-over, the shape of its code:
-   * - the outgoing song dives under a low-pass: open to 5 %, down to 2.2 kHz by 35 %, held there
-   *   to 45 %, then down to 1 kHz at the end (smoothstep between);
-   * - its level: 1 until 45 %, then a smoothstep to 0; the next song's: 0 until 30 %, then a
-   *   smoothstep to 1; the outgoing one capped by what the next one has taken (their sum <= 1);
-   * - the basses swap between 45 % and 55 %: the next song's bass to 0.55 at the middle, then to
-   *   1, the outgoing one's the rest; each no lower than -24 dB.
+   * The underwater hand-over's levels and EQ, around the switch at [Plan.bassSwapAt]:
+   * - the next song is heard early (a quarter into the overlap) with no bass and its middle held
+   *   back, so the outgoing voice has that band; it opens over the last bar and is whole at the switch;
+   * - the outgoing song goes under a low-pass that closes slowly (to ~3 kHz), still there at nearly
+   *   its level; at the switch it drops to half, dull and with no middle, and fades;
+   * - while the outgoing song still sings it is left nearly clear and full, the next one only hinted
+   *   under it: the verse is heard out, and the going under starts as its last line ends;
+   * - one bass at a time: swapped over a beat at the switch. At different tempos two beats would
+   *   fight, so the outgoing song gives up its kick and bass shortly before it, as the next one's
+   *   middle opens.
    */
-  fun underwaterMix(p: Float): Mix {
+  fun underwaterMix(plan: Plan, p: Float): Mix {
     fun ss(t: Float): Float = t.coerceIn(0f, 1f).let { it * it * (3 - 2 * it) }
-    val lpHz =
-      when {
-        p <= 0.05f -> 20_000.0
-        p <= 0.35f -> 20_000.0 + (2_200.0 - 20_000.0) * ss((p - 0.05f) / 0.30f)
-        p <= 0.45f -> 2_200.0
-        else -> 2_200.0 + (1_000.0 - 2_200.0) * ss((p - 0.45f) / 0.55f)
-      }
-    // The strip's low-pass runs 20 kHz (0) to 700 Hz (1), even in log frequency.
-    val lowPass = (ln(lpHz / 20_000.0) / ln(700.0 / 20_000.0)).toFloat().coerceIn(0f, 1f)
-    val phase = ((p - 0.45f) / 0.10f).coerceIn(0f, 1f)
-    val inBass = if (phase <= 0.5f) phase / 0.5f * 0.55f else 0.55f + (phase - 0.5f) / 0.5f * 0.45f
-    // A bass level as the strip's cut: 0 open, 1 at its -26 dB shelf; -24 dB at most.
-    fun cut(linear: Float): Float = (-20 * log10(linear.coerceAtLeast(0.0631f).toDouble()) / 26.0).toFloat().coerceIn(0f, 24f / 26f)
-    val inGain = if (p < 0.30f) 0f else ss((p - 0.30f) / 0.70f)
-    val outStage = if (p <= 0.45f) 1f else 1f - ss((p - 0.45f) / 0.55f)
+    fun between(from: Float, to: Float): Float = if (to <= from) (if (p >= to) 1f else 0f) else ss((p - from) / (to - from))
+    val c = plan.bassSwapAt
+    // A real beat (a song counted at half time has two in one of its own).
+    val beat = plan.beatFraction * if (plan.overlapMs * plan.beatFraction > SLOW_BEAT_MS) 0.5f else 1f
+    val apart = plan.style != Style.BEAT_MATCH
+    // How far into the overlap before the switch (a switch right at the start: all of it).
+    val q = if (c > 1e-4f) (p / c).coerceIn(0f, 1f) else 1f
+    fun along(from: Float, to: Float): Float = ss((q - from) / (to - from))
+    // The overlap after its last line (at least its last third): the outgoing song goes under there.
+    val silentFrom = if (c > 1e-4f) (plan.lineEndsAt / c).coerceIn(0f, 0.67f) else 0f
+    fun under(from: Float, to: Float): Float = along(silentFrom + (1 - silentFrom) * from, silentFrom + (1 - silentFrom) * to)
+    val swap = between(c - beat, c + beat / 4)
+    val after = between(c - beat, c + beat)
+    // Nothing jumps at the first frame when the switch comes early.
+    val eased = between(0f, 2 * beat)
+    // It opens over the last bar, or at different tempos as the outgoing beat leaves: the two thin
+    // at once were a hole of 3 s before the switch (12 dB down), and a jump on it.
+    val openBy = if (apart) maxOf(under(0.5f, 1f), between(c - 4 * beat, c)) else between(c - 4 * beat, c)
+    val underGain = 1f - 0.2f * under(0.3f, 1f)
+    val tail = if (c >= 1f) 0f else ((p - c) / (1f - c)).coerceIn(0f, 1f)
+    val outGain = (underGain + (0.5f - underGain) * after) * cos(tail * PI / 2).toFloat()
+    val inThin = if (apart) 0.62f else 0.55f - 0.2f * along(0.3f, 0.8f)
     return Mix(
-      outGain = minOf(outStage, 1f - inGain),
-      inGain = inGain,
-      outLowPass = lowPass,
-      outBassCut = cut(1f - inBass),
-      inBassCut = cut(inBass),
+      outGain = 1f + (outGain - 1f) * eased,
+      inGain = (if (silentFrom > 0.2f) 0.5f * along(0f, 0.25f) + 0.3f * under(0f, 0.3f) else 0.8f * along(0f, 0.25f)) + 0.2f * between(c - 2 * beat, c),
+      outBassCut = maxOf(swap, if (apart) under(0.7f, 0.95f) else 0f),
+      inBassCut = 1f - swap,
+      outLowPass = (0.55f * under(0.05f, 0.7f) + 0.2f * after + 0.15f * tail) * eased,
+      inHighPass = inThin * (1f - openBy),
+      outMidCut = 0.5f * after * eased,
+      inMidCut = 0.45f * (1f - maxOf(under(0.2f, 0.7f), between(c - 3 * beat, c - beat / 2))),
     )
   }
 
@@ -1818,11 +1884,19 @@ object AutomixPlanner {
   private const val MIN_LOOP_ENERGY = 30
   /** Room the player needs after a transition that does not stretch the next song. */
   private const val HANDOVER_ROOM_MS = 1_500L
-  /** The underwater hand-over: within the last 30 s, at most 16 s (8 s without a beat). */
+  /** The underwater hand-over: within the last 30 s (more for the long preset). */
   private const val UNDERWATER_WINDOW_MS = 30_000.0
-  private const val UNDERWATER_MAX_MS = 16_000.0
-  private const val UNDERWATER_PLAIN_MS = 8_000.0
-  private const val UNDERWATER_UNMATCHED_MS = 8_500.0
+  /** Both songs together less than this is no hand-over. */
+  private const val UNDERWATER_LEAST_MS = 5_000.0
+  /** The outgoing song fading under the next one's first lines, at most. */
+  private const val UNDERWATER_TAIL_MS = 10_000.0
+  /** What the player needs of the outgoing song after the blend (the render's HANDOVER_SLACK_MS). */
+  private const val UNDERWATER_ROOM_MS = 4_000L
+  /** A first line past this gives way to the drop before it; nothing past the deepest is a cue. */
+  private const val LATE_VOCAL_MS = 30_000L
+  private const val UNDERWATER_DEEPEST_MS = 60_000.0
+  /** A beat longer than this (under 86 bpm) is counted at half time. */
+  private const val SLOW_BEAT_MS = 700.0
   /** Yuma's plain fade: 9 s. */
   private const val FADE_MS = 9_000.0
 
@@ -1838,7 +1912,7 @@ object AutomixPlanner {
 
   fun mixAt(plan: Plan, progress: Float): Mix {
     val p = progress.coerceIn(0f, 1f)
-    if (plan.underwater) return underwaterMix(p)
+    if (plan.underwater) return underwaterMix(plan, p)
     if (plan.fade) return fadeMix(p)
     if (plan.flavour != Flavour.NONE) return flavourMix(plan, p)
     if (plan.club) return clubMix(plan, p)

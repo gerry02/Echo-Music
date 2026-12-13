@@ -417,7 +417,8 @@ class AutomixPlannerTest {
     val next = track(mixIn = 30_250).copy(firstVocalMs = 12_000)
     val p2 = AutomixPlanner.plan(track(), next, 60_000, 5_000)!!
     val takenOver = p2.incomingStartMs + p2.bassSwapAt * p2.overlapMs * p2.incomingSpeed
-    assertTrue("its first line at 12 s, it takes over at $takenOver", takenOver <= 12_000 + 1)
+    // (on the bar the line opens: its first word may be a pickup, up to a beat before it)
+    assertTrue("its first line at 12 s, it takes over at $takenOver", takenOver <= 12_000 + next.periodMs)
   }
 
   /** A song whose shape the analysis found: intro, body, outro. */

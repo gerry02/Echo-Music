@@ -14,7 +14,7 @@ class BlendFallbackTest {
     return FloatArray(seconds * rate * 2) { (r.nextFloat() - 0.5f) * 0.2f }
   }
 
-  private fun plan(club: Boolean) =
+  private fun plan(club: Boolean, sung: Boolean = false) =
     AutomixPlanner.Plan(
       style = AutomixPlanner.Style.BEAT_MATCH,
       triggerMs = 100_000,
@@ -22,10 +22,11 @@ class BlendFallbackTest {
       overlapMs = 27_000,
       beatFraction = 1f / 64,
       club = club,
+      sung = sung,
     )
 
-  private fun render(club: Boolean): RenderedBlend? {
-    val p = plan(club)
+  private fun render(club: Boolean, sung: Boolean = false): RenderedBlend? {
+    val p = plan(club, sung)
     val outFrom = p.triggerMs - BlendRenderer.preMs(p)
     val incFrom = p.incomingStartMs - BlendRenderer.INCOMING_LEAD_MS
     val src =
@@ -45,6 +46,15 @@ class BlendFallbackTest {
     assertTrue(r!!.report, r.report.contains("long fade"))
     val lenS = (r.blendEndIndex - r.triggerIndex).toDouble() / rate
     assertTrue("fade of $lenS s", lenS >= 15.0 && lenS <= 16.5)
+  }
+
+  @Test
+  fun aSungSongThatCannotBeLockedGoesUnderwaterOverItsWholeLength() {
+    val r = render(club = false, sung = true)
+    assertNotNull(r)
+    assertTrue(r!!.report, r.report.contains("underwater") && !r.report.contains("echo cut"))
+    val lenS = (r.blendEndIndex - r.triggerIndex).toDouble() / rate
+    assertTrue("hand-over of $lenS s", lenS in 26.5..27.5)
   }
 
   @Test

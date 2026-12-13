@@ -172,6 +172,9 @@ object BlendRenderer {
   private const val MAX_GRID_MISMATCH = 0.001
   /** A kick grid this far off the tracker's line (a few hundredths of a ms per beat): not the beat. */
   private const val MAX_GRID_OFF_TRACKER = 0.003
+  /** How far uneven beats must agree on a kick grid's phase for its tempo to stand against the analysis'. */
+  private const val MIN_UNEVEN_AGREE = 0.6
+  private const val MAX_UNEVEN_OFF = 0.008
   /** Close enough to keep when the transition is due before a try reaches the target (ms). */
   private const val NEAR_P95_MS = 15.0
   private const val NEAR_MAX_MS = 25.0
@@ -400,7 +403,11 @@ object BlendRenderer {
     // local grid, least squares over the beats near the blend): it folded something else, the
     // off-beat bass of a thin outro ("Runaway": 499.2 ms against the tracker's 495.7, 43 beats 7.9 ms
     // off the line, the stretch then 1.3 % off the next song). The line's tempo is the one then.
-    fun onLine(g: Grid, f: Fit, p: Double) = f.rmsMs.isNaN() || abs(g.period / p - 1) <= MAX_GRID_OFF_TRACKER
+    // With no line to compare with (beats too uneven for one), a fold away from the analysis' tempo
+    // counts only if the beats agree on it: "Mambolosco" folded at 480.3 ms with its beats at 0.38
+    // on it, against 471.5 measured over the whole song, and the stretch came out 1.4 % off; and
+    // never far from it ("Icy Subzero": 974 ms for two beats of 480).
+    fun onLine(g: Grid, f: Fit, p: Double) = abs(g.period / p - 1) <= (if (f.rmsMs.isNaN() && g.agree >= MIN_UNEVEN_AGREE) MAX_UNEVEN_OFF else MAX_GRID_OFF_TRACKER)
     val outOk = gOut?.takeIf { it.sharpness >= MIN_SHARPNESS && onLine(it, outFit, outFit.period) }
     val inOk = gIn?.takeIf { it.sharpness >= MIN_SHARPNESS && onLine(it, incFit, pIn) }
     val gOutUsed = outOk ?: trackerGrid(outBeats, gOut?.takeIf { onLine(it, outFit, outFit.period) }?.period ?: outFit.period, tMs - 8_000, tMs + lMs * r + 500)
@@ -889,11 +896,32 @@ object BlendRenderer {
    * techno record, a few beats from the end, was the fallback heard most and sounded worst.
    */
   private fun unsynced(src: BlendSources, plan: AutomixPlanner.Plan, kT: Int, outSongEndMs: Long, why: String): RenderedBlend? =
-    // The underwater hand-over keeps the two songs apart by itself (the next one silent until 30 %,
-    // the outgoing one dull and fading from 45 %): as planned, each at its own tempo.
-    if (plan.ownCurves) asPlanned(src, plan.copy(incomingSpeed = 1f), kT, "$why: ${if (plan.underwater) "underwater" else "fade"} at their own tempos")
+    // A song that sings goes underwater, each at its own tempo, whatever was planned: long, filtered,
+    // the switch where the next one starts to sing. Never the echo cut ("molto veloce, strano").
+    if (plan.underwater || (plan.sung && !plan.club)) asPlanned(src, apart(plan), kT, "$why: underwater at their own tempos")
+    else if (plan.ownCurves) asPlanned(src, plan.copy(incomingSpeed = 1f), kT, "$why: fade at their own tempos")
     else if (plan.club) longFade(src, plan, kT, outSongEndMs, "$why: long fade") ?: echoCut(src, plan, outSongEndMs, "$why: echo cut")
     else echoCut(src, plan, outSongEndMs, "$why: echo cut")
+
+  /** [plan] as an underwater hand-over with nothing stretched: the next song still reaches its cue at the switch. */
+  private fun apart(plan: AutomixPlanner.Plan): AutomixPlanner.Plan {
+    val cue = if (!plan.underwater && plan.dropOnCue) 1f else plan.bassSwapAt
+    // The outgoing song has two beats at least to fade over after the switch.
+    val beatMs = plan.overlapMs * plan.beatFraction
+    val before = cue * plan.overlapMs
+    val len = before + maxOf(plan.overlapMs - before, 2 * beatMs)
+    return plan.copy(
+      style = AutomixPlanner.Style.SMOOTH,
+      underwater = true,
+      fx = AutomixPlanner.Fx.NONE,
+      incomingSpeed = 1f,
+      overlapMs = len.roundToLong(),
+      beatFraction = beatMs / len,
+      bassSwapAt = before / len,
+      lineEndsAt = plan.lineEndsAt * plan.overlapMs / len,
+      incomingStartMs = (plan.incomingStartMs + before * plan.incomingSpeed - before).roundToLong(),
+    )
+  }
 
   /**
    * Both songs at their own tempo from the planned point, over up to [LONG_FADE_MS]: the next one

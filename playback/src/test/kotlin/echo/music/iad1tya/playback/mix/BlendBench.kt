@@ -38,7 +38,7 @@ class BlendBench {
     // -Pmix.pair="A;B": one pair, each a file or a YouTube id (fetched with yt-dlp into
     // mixbench-out/pairs-cache), rendered to WAV: a pair that sounded bad, heard before an APK.
     val pairArg = System.getProperty("mix.pair")?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }
-    assumeTrue("set -Pmix.dir or -Pmix.pair to run the blend bench", !dirs.isNullOrEmpty() || pairArg?.size == 2)
+    assumeTrue("set -Pmix.dir or -Pmix.pair to run the blend bench", !dirs.isNullOrEmpty() || (pairArg?.size ?: 0) >= 2)
     // -Pmix.classify=true: what the planner decides for each pair (no render).
     // The listener's length preset: -Pmix.length=SHORT|MEDIUM|LONG.
     benchLength = AutomixPlanner.lengthOf(System.getProperty("mix.length"))
@@ -72,7 +72,7 @@ class BlendBench {
     // The tempo ride before a stretched blend: -Pmix.ramp=<beats> (0: none).
     BlendRenderer.benchRampBeats = System.getProperty("mix.ramp")?.toIntOrNull() ?: 16
     val pairs =
-      if (pairArg != null) listOf(songFile(pairArg[0]) to songFile(pairArg[1]))
+      if (pairArg != null) pairArg.map { songFile(it) }.zipWithNext() // A;B;C: A into B, B into C
       else if (chain) dirs!!.flatMap { d ->
         val files = File(d).listFiles { f -> f.extension.lowercase() in exts }?.sortedBy { it.name } ?: emptyList()
         files.zipWithNext()
@@ -148,6 +148,12 @@ class BlendBench {
         }
         run {
           val at = if (plan.dropOnCue) 1f else plan.bassSwapAt
+          if (plan.underwater) {
+            // What the listener hears of both: the frames with both levels over 0.3.
+            val heard = (0 until 1_000).count { AutomixPlanner.mixAt(plan, it / 1_000f).let { m -> m.outGain > 0.3f && m.inGain > 0.3f } } * plan.overlapMs / 1_000_000.0
+            log("$tag: UNDERWATER both heard %.1f s of %.1f, switch %.1f s into it at %.2f s of the next song, its first line at %s".format(
+              heard, plan.overlapMs / 1000.0, plan.bassSwapAt * plan.overlapMs / 1000, (plan.incomingStartMs + plan.bassSwapAt * plan.overlapMs * plan.incomingSpeed) / 1000, firstIn))
+          }
           val landOut = plan.triggerMs + at * plan.overlapMs
           val landIn = plan.incomingStartMs + at * plan.overlapMs * plan.incomingSpeed
           log("$tag: lands out %.2f s, in %.2f s (beat out %.0f ms, in %.0f ms); voice out near: %s; voice in near: %s".format(
