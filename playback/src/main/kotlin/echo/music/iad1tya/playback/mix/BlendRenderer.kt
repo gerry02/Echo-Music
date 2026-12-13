@@ -141,7 +141,17 @@ object BlendRenderer {
   const val TARGET_MAX_MS = 20.0
   private const val ANALYSIS_RATE = 22_050
   private const val CHECK_RATE = 16_000
-  private const val STRETCH_TOLERANCE_MS = 3.0
+  /**
+   * How far a frame of the stretched song may sit from its place, in the blend and in the ride
+   * before it, and how much it is drawn back there (see [TimeStretcher]). 3 ms with no draw left a
+   * frame in four badly joined (likeness under 0.8 on ten songs, techno and rap): a bass note
+   * needs up to a cycle, 10-20 ms, to follow on from itself, and the outgoing song crackled in the
+   * seconds before the mix. Now 3 in 100 in the ride, where it plays alone. In the blend the place
+   * comes first: at 10 ms there two blends of nine lost the lock (their grid read 0.1-0.2 % off).
+   */
+  private const val STRETCH_TOLERANCE_MS = 4.0
+  private const val RIDE_TOLERANCE_MS = 16.0
+  private const val STRETCH_CENTRING = 0.4
   private const val BLOCK = 64
   private const val TRIES = 5
   private const val AUDIBLE = 0.1f
@@ -807,7 +817,7 @@ object BlendRenderer {
     // The ride, rendered first on its own: the speed follows where the stretcher reads (its nominal
     // input position), and the output frame where that reaches the trigger is where the ride ends.
     val from = kT - rampIn
-    val stretcher = TimeStretcher(2, src.rate, from.toLong(), STRETCH_TOLERANCE_MS)
+    val stretcher = TimeStretcher(2, src.rate, from.toLong(), RIDE_TOLERANCE_MS, STRETCH_CENTRING)
     val maxOut = rampIn + after + src.rate
     var y = FloatArray(maxOut * 2)
     var produced = 0
@@ -817,6 +827,7 @@ object BlendRenderer {
       val nominal = stretcher.nominalInputPosition
       val x = ((nominal - from) / rampIn).coerceIn(0.0, 1.0)
       stretcher.speed = 1 + (r - 1) * x
+      if (x >= 1) stretcher.tolerate(STRETCH_TOLERANCE_MS)
       val n = minOf(256, src.outFrames - fed)
       val before = produced
       val chunk = stretcher.process(src.out, fed * 2, n)
@@ -857,7 +868,7 @@ object BlendRenderer {
       if (n > 0) System.arraycopy(src.out, kT * 2, tl, kT * 2, n * 2)
       return tl
     }
-    val stretcher = TimeStretcher(2, src.rate, 0L, STRETCH_TOLERANCE_MS).also { it.speed = r }
+    val stretcher = TimeStretcher(2, src.rate, 0L, STRETCH_TOLERANCE_MS, STRETCH_CENTRING).also { it.speed = r }
     var produced = 0
     var fed = kT
     while (produced < after && fed < src.outFrames) {
